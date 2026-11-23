@@ -571,7 +571,7 @@ test("长字幕复核的预授权含待复核字幕、原文和系统提示，co
   writeFileSync(contextPath, "术语表".repeat(2_000));
   const input = {
     role: "review" as const, callRef: "review:17:v1", inputPath,
-    outputPath: join(dir, "en_zh_fix.srt"),
+    outputPath: join(dir, "en_zh_review.patch.json"),
     contextFiles: [contextPath], referenceFiles: [referencePath],
   };
   const bigModel = { ...model, contextWindow: 1_000_000, maxTokens: 65_536 } as Model<any>;
@@ -595,4 +595,40 @@ test("长字幕复核的预授权含待复核字幕、原文和系统提示，co
     assert.equal(f.calls.filter((call) => call === `provider:${operation}`).length, 1);
     assert.equal(f.status(), "success");
   }
+});
+
+test("长 SRT 复核补丁协议的预授权与 claim 使用同一输入估算（1424 条）", async (t) => {
+  setPriceEnv();
+  const dir = mkdtempSync(join(tmpdir(), "review-srt-budget-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const inputPath = join(dir, "en_zh.srt");
+  const referencePath = join(dir, "en_fix.srt");
+  const zhBlocks: string[] = [];
+  const enBlocks: string[] = [];
+  for (let i = 1; i <= 1424; i += 1) {
+    zhBlocks.push(`${i}\n00:00:01,000 --> 00:00:02,000\n第 ${i} 条中文待复核字幕内容用于测试预授权估算`);
+    enBlocks.push(`${i}\n00:00:01,000 --> 00:00:02,000\nCue number ${i} English reference subtitle line.`);
+  }
+  writeFileSync(inputPath, `${zhBlocks.join("\n\n")}\n`, "utf8");
+  writeFileSync(referencePath, `${enBlocks.join("\n\n")}\n`, "utf8");
+  const input = {
+    role: "review" as const,
+    callRef: "review:8:v1",
+    inputPath,
+    outputPath: join(dir, "en_zh_review.patch.json"),
+    referenceFiles: [referencePath],
+  };
+  const bigModel = { ...model, contextWindow: 1_000_000, maxTokens: 65_536 } as Model<any>;
+  const now = new Date("2026-11-15T00:00:00Z");
+  const context = buildSubagentContext(input);
+  assert.ok(String(context.messages[0].content).includes("entry_count: 1424"));
+  const reservation = estimateSubagentRequest(bigModel, context, now);
+
+  const f = fixture({ preauthorized: true, reservedAmount: reservation.amount });
+  const guarded = budgetModels(f.models, { episodeId: 8 }, f.deps);
+  const freshContext = tagBudgetCall(buildSubagentContext(input), {
+    episodeId: 8, purpose: "review", provider: "deepseek", model: "mock-main", callRef: input.callRef,
+  });
+  await guarded.completeSimple(bigModel, freshContext, {});
+  assert.equal(f.status(), "success");
 });

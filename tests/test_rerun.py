@@ -2,8 +2,9 @@
 
 模拟场景：
 - prepare 按时间范围生成局部源稿与 call_ref，空范围不派发
-- apply-translate 对缺失／intent／failed／unknown 账本拒绝，成功后只合并范围内模型产物
-- finalize 校验复核账本、复核不得越界、override 跨重跑保留并重新送审
+- apply-translate 对缺失／intent／failed／unknown 账本拒绝，成功后只合并范围内模型产物并派发结构化补丁复核
+- finalize（补丁协议）：校验复核账本、合法补丁与合法空补丁、越界/重复 ID、错版本、空译文、时间轴字段与截断输出，override 跨重跑保留并重新送审
+- finalize（旧版 SRT 兼容）：对齐旧版局部 SRT 兼容通过；越界、少条、区间内改时间点、重排均拒绝并保留原产物
 - split 变体执行 resplit 与 provenance，completed 请求幂等返回
 """
 import json
@@ -183,19 +184,32 @@ def test_apply_translate_requires_current_success(conn, tmp_path, status):
         rerun.cmd_apply_translate(conn, seeded["request_id"], now=LATER)
 
 
+def _write_rerun_patch(dispatch, edits, *, base_sha=None, entry_count=None):
+    input_path = Path(dispatch["inputPath"])
+    blocks = [b for b in input_path.read_text(encoding="utf-8").strip().split("\n\n") if b.strip()]
+    payload = {
+        "format": "subtitle_review_patch",
+        "version": 1,
+        "base_sha256": base_sha if base_sha is not None else sha256_file(input_path),
+        "entry_count": entry_count if entry_count is not None else len(blocks),
+        "edits": edits,
+    }
+    Path(dispatch["outputPath"]).write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+
+
 def test_full_rerun_preserves_outside_override_and_completes_once(conn, tmp_path):
     seeded = _seed(conn, tmp_path)
     prepared, directory = _prepare(conn, seeded)
     review_dispatch = _apply(conn, seeded, prepared)
     assert review_dispatch["dispatch"]["role"] == "review"
+    assert review_dispatch["dispatch"]["outputPath"].endswith("review_patch.json")
+    assert review_dispatch["dispatch"]["referenceFiles"] == [str(directory / "source.srt")]
     merged = (directory / "merged_translate.srt").read_text(encoding="utf-8")
     assert "新模型译文" in merged
     assert "人工下一句" not in merged, "override 应在 finalize 统一重放，而非翻译阶段混入"
     assert "下一句" in merged
 
-    Path(review_dispatch["dispatch"]["outputPath"]).write_text(
-        "1\n00:00:01,000 --> 00:00:03,000\n复核新译文\n", encoding="utf-8"
-    )
+    _write_rerun_patch(review_dispatch["dispatch"], [{"id": 1, "text": "复核新译文"}])
     _seed_outcome(conn, seeded, review_dispatch["dispatch"]["callRef"], "review", "success")
     finalized = rerun.cmd_finalize(conn, seeded["request_id"], now="2026-11-01T15:00:00+00:00")
     assert finalized["has_conflicts"] is False
@@ -212,27 +226,80 @@ def test_full_rerun_preserves_outside_override_and_completes_once(conn, tmp_path
     assert repeated["revision_id"] == finalized["revision_id"]
 
 
-def test_review_output_cannot_escape_rejected_scope(conn, tmp_path):
+def test_rerun_accepts_legal_empty_patch_and_preserves_override(conn, tmp_path):
     seeded = _seed(conn, tmp_path)
     prepared, _ = _prepare(conn, seeded)
     review_dispatch = _apply(conn, seeded, prepared)
-    Path(review_dispatch["dispatch"]["outputPath"]).write_text(
-        "1\n00:00:01,000 --> 00:00:03,000\n范围内\n\n"
-        "2\n00:00:04,000 --> 00:00:06,000\n越界修改\n",
-        encoding="utf-8",
-    )
+    _write_rerun_patch(review_dispatch["dispatch"], [])
     _seed_outcome(conn, seeded, review_dispatch["dispatch"]["callRef"], "review", "success")
-    with pytest.raises(rerun.RerunError, match="超出驳回范围"):
-        rerun.cmd_finalize(conn, seeded["request_id"], now=LATER)
+    finalized = rerun.cmd_finalize(conn, seeded["request_id"], now="2026-11-01T15:00:00+00:00")
+    assert finalized["has_conflicts"] is False
+    detail = service.detail(conn, episode_id=seeded["episode_id"])
+    assert [cue["text"] for cue in detail["cues"]] == ["新模型译文", "人工下一句"]
+
+
+def test_review_output_cannot_escape_rejected_scope(conn, tmp_path):
+    seeded = _seed(conn, tmp_path)
+    prepared, directory = _prepare(conn, seeded)
+    review_dispatch = _apply(conn, seeded, prepared)
+    _seed_outcome(conn, seeded, review_dispatch["dispatch"]["callRef"], "review", "success")
+    patch_path = Path(review_dispatch["dispatch"]["outputPath"])
+    base_sha = sha256_file(Path(review_dispatch["dispatch"]["inputPath"]))
+
+    bad_patches = [
+        json.dumps({"format": "subtitle_review_patch", "version": 1, "base_sha256": base_sha, "entry_count": 1, "edits": [{"id": 2, "text": "越界修改"}]}),
+        json.dumps({"format": "subtitle_review_patch", "version": 1, "base_sha256": "0" * 64, "entry_count": 1, "edits": []}),
+        json.dumps({"format": "subtitle_review_patch", "version": 1, "base_sha256": base_sha, "entry_count": 1, "edits": [{"id": 1, "text": "甲"}, {"id": 1, "text": "乙"}]}),
+        json.dumps({"format": "subtitle_review_patch", "version": 1, "base_sha256": base_sha, "entry_count": 1, "edits": [{"id": 1, "text": "。"}]}),
+        json.dumps({"format": "subtitle_review_patch", "version": 1, "base_sha256": base_sha, "entry_count": 1, "edits": [{"id": 1, "text": "改时间", "start": 1000, "end": 2500}]}),
+        '{"format":"subtitle_review_patch","version":1',
+    ]
+    for payload in bad_patches:
+        patch_path.write_text(payload, encoding="utf-8")
+        with pytest.raises(rerun.RerunError, match="超出驳回范围"):
+            rerun.cmd_finalize(conn, seeded["request_id"], now=LATER)
+        assert patch_path.read_text(encoding="utf-8") == payload
+        assert not (directory / "candidate.srt").exists()
+
+
+def test_rerun_legacy_srt_compat_and_strict_timeline_rejection(conn, tmp_path):
+    """兼容旧版局部 SRT；越界、少条或区间内改写时间边界均拒绝并保留原产物。"""
+    seeded = _seed(conn, tmp_path)
+    prepared, directory = _prepare(conn, seeded)
+    review_dispatch = _apply(conn, seeded, prepared)
+    _seed_outcome(conn, seeded, review_dispatch["dispatch"]["callRef"], "review", "success")
+
+    # 模拟旧协议 state.json：review_output 指向 reviewed.srt，无 review_protocol
+    state_path = directory / "state.json"
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    state.pop("review_protocol", None)
+    legacy_srt = directory / "reviewed.srt"
+    state["review_output"] = str(legacy_srt)
+    state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    for bad in (
+        "1\n00:00:01,000 --> 00:00:03,000\n范围内\n\n2\n00:00:04,000 --> 00:00:06,000\n越界修改\n",
+        "1\n00:00:01,200 --> 00:00:02,800\n区间内改写边界\n",
+        "not valid srt",
+    ):
+        legacy_srt.write_text(bad, encoding="utf-8")
+        with pytest.raises(rerun.RerunError, match="超出驳回范围"):
+            rerun.cmd_finalize(conn, seeded["request_id"], now=LATER)
+        assert legacy_srt.read_text(encoding="utf-8") == bad
+        assert not (directory / "candidate.srt").exists()
+
+    legacy_srt.write_text("1\n00:00:01,000 --> 00:00:03,000\n旧版对齐复核\n", encoding="utf-8")
+    finalized = rerun.cmd_finalize(conn, seeded["request_id"], now="2026-11-01T15:00:00+00:00")
+    assert finalized["has_conflicts"] is False
+    detail = service.detail(conn, episode_id=seeded["episode_id"])
+    assert [cue["text"] for cue in detail["cues"]] == ["旧版对齐复核", "人工下一句"]
 
 
 def test_finalize_requires_review_success(conn, tmp_path):
     seeded = _seed(conn, tmp_path)
     prepared, _ = _prepare(conn, seeded)
     review_dispatch = _apply(conn, seeded, prepared)
-    Path(review_dispatch["dispatch"]["outputPath"]).write_text(
-        "1\n00:00:01,000 --> 00:00:03,000\n范围内\n", encoding="utf-8"
-    )
+    _write_rerun_patch(review_dispatch["dispatch"], [{"id": 1, "text": "范围内"}])
     with pytest.raises(rerun.RerunError, match="账本"):
         rerun.cmd_finalize(conn, seeded["request_id"], now=LATER)
 
@@ -241,9 +308,7 @@ def test_split_variant_reruns_resplit_and_provenance(conn, tmp_path):
     seeded = _seed(conn, tmp_path, variant="split")
     prepared, _ = _prepare(conn, seeded)
     review_dispatch = _apply(conn, seeded, prepared)
-    Path(review_dispatch["dispatch"]["outputPath"]).write_text(
-        "1\n00:00:01,000 --> 00:00:03,000\n复核新译文\n", encoding="utf-8"
-    )
+    _write_rerun_patch(review_dispatch["dispatch"], [{"id": 1, "text": "复核新译文"}])
     _seed_outcome(conn, seeded, review_dispatch["dispatch"]["callRef"], "review", "success")
     finalized = rerun.cmd_finalize(conn, seeded["request_id"], now=LATER)
     assert finalized["has_conflicts"] is False

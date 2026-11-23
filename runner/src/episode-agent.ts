@@ -284,14 +284,14 @@ export function episodeTools(episodeId: number, options: EpisodeToolOptions = {}
 
 export function episodePrompt(input: { episodeId: number; guid: string; title?: string; status?: string }): string {
   const resume = input.status === "translated"
-    ? "当前翻译与 en_zh.srt 已完成。严禁重复下载、转写或翻译；按当前 apply 的 dispatch 调用 episode_dispatch 完成复核，读取复核稿并写 _context/review_notes.md，然后 finalize。若已有成功复核任务，复用同 callRef，不新建付费任务。\n"
+    ? "当前翻译与 en_zh.srt 已完成。严禁重复下载、转写或翻译；按当前 apply 的 dispatch 调用 episode_dispatch 完成复核，读取复核补丁（或已有旧版复核稿）并写 _context/review_notes.md，然后 finalize。若已有成功复核任务，复用同 callRef，不新建付费任务。\n"
     : input.status === "transcribed"
     ? "当前转写与 scribe_raw.json 已完成。严禁再次下载或转写。若已有 en_zh.txt，先执行 apply 并复用已成功的翻译；否则从 pipeline_wordrender 开始。\n"
     : input.status === "downloaded"
       ? "当前音频已下载。从 pipeline_transcribe 开始，不重复 episode_download。\n"
       : "";
   return `${resume}只处理 Episode ${input.episodeId}（guid=${input.guid}，标题=${input.title ?? "未知"}）。按顺序调用工具：episode_download → pipeline_transcribe → pipeline_wordrender → pipeline_orchestrate prepare。
-随后读取必要源稿与 hits，填写 _context/brief.md、gaps.md、glossary.md；执行 fix，定点阅读/修正 en_fix.srt，再 fix manualDone=true。复核完成后必须读取复核稿并写 _context/review_notes.md，再 finalize。
+随后读取必要源稿与 hits，填写 _context/brief.md、gaps.md、glossary.md；执行 fix，定点阅读/修正 en_fix.srt，再 fix manualDone=true。复核完成后必须读取复核补丁（或已有旧版复核稿）并写 _context/review_notes.md，再 finalize。
 严格按 prepare/apply 返回的 dispatch 与 callRef 调用 episode_dispatch 完成翻译和复核，再分别 apply、finalize。说话人身份无法确认时使用匿名标签，不臆造真名。
 如果 apply 返回 repairEntries，依据给出的原文和术语表，仅补译列出的条目（重号条目也按原文重译，不猜测编号。原文确实仅含标点时可标记「（原文无可译文本）」），传给 pipeline_orchestrate apply 的 repairs 参数一次提交。补译仍失败或 apply 未给出 repairEntries 时停止并报告。
 付费工具返回 unknown/failed 或调用状态不明时立即停止并报告，不自动重试，不更换 callRef 重发。不得审批、上传或交付，最终只推进到 reviewing。每一步都必须实际调用工具；不要只回复“继续执行”等文字，除非已到达 reviewing 或遇到需要人工处理的失败。`;

@@ -157,7 +157,7 @@ def _dispatch(state: dict, role: str) -> dict:
             "model": "deepseek-flash" if role == "translate" else "deepseek-v4-pro",
         },
         "contextFiles": state.get("context_files", []),
-        "referenceFiles": [state["source_path"]],
+        "referenceFiles": [state["translate_input"]] if role == "review" else [state["source_path"]],
         "targetLang": "zh",
     }
 
@@ -205,8 +205,10 @@ def cmd_prepare(conn, request_id: int, *, now: str) -> dict:
         "directory": str(directory),
         "translate_input": str(source_input),
         "translate_output": str(directory / "translated.txt"),
+        "review_protocol": "patch_v1",
         "review_input": str(directory / "review_input.srt"),
-        "review_output": str(directory / "reviewed.srt"),
+        "review_output": str(directory / "review_patch.json"),
+        "reviewed_srt": str(directory / "reviewed.srt"),
         "context_files": [
             str(source_path.parent / "_context" / "brief.md"),
             str(source_path.parent / "_context" / "glossary.md"),
@@ -267,6 +269,7 @@ def cmd_apply_translate(conn, request_id: int, *, now: str) -> dict:
     _write(merged_path, _serialized(merged))
     state["merged_translate"] = str(merged_path)
     review_sha = hashlib.sha256(translated_payload).hexdigest()
+    state["review_base_sha256"] = review_sha
     state["call_refs"]["review"] = f"rerun-review:{request_id}:{review_sha}"
     state["phase"] = "review_pending"
     _save_state(directory, state)
@@ -341,13 +344,53 @@ def cmd_finalize(conn, request_id: int, *, now: str) -> dict:
     if state["phase"] != "review_pending" or request["status"] != "running":
         raise RerunError("finalize 要求 review_pending / running")
     _ledger_success(conn, request, state["call_refs"]["review"], "review")
-    reviewed = _parse(Path(state["review_output"]))
     source_entries = _parse(Path(state["translate_input"]))
-    for entry in reviewed:
-        if not any(
-            entry.start >= source.start and entry.end <= source.end for source in source_entries
-        ):
-            raise RerunError("复核产物超出驳回范围或改写源时间轴")
+    review_input_path = Path(state["review_input"])
+    if not review_input_path.is_file():
+        raise RerunError(f"缺少局部复核基稿: {review_input_path}")
+    expected_review_sha = state.get("review_base_sha256")
+    if expected_review_sha and hashlib.sha256(review_input_path.read_bytes()).hexdigest() != expected_review_sha:
+        raise RerunError("局部复核基稿与派发版本不一致")
+    review_input_entries = _parse(review_input_path)
+    if len(review_input_entries) != len(source_entries) or any(
+        entry.start != source.start or entry.end != source.end
+        for entry, source in zip(review_input_entries, source_entries)
+    ):
+        raise RerunError("局部复核基稿与驳回源条目时间轴不一致")
+
+    review_output_path = Path(state["review_output"])
+    if not review_output_path.is_file():
+        raise RerunError(f"缺少复核产物: {review_output_path}")
+    use_patch = state.get("review_protocol") == "patch_v1" or review_output_path.suffix == ".json"
+    if use_patch:
+        reviewed_srt_path = Path(state.get("reviewed_srt") or (directory / "reviewed.srt"))
+        try:
+            _run_skill(
+                ["apply-review", str(review_input_path), str(review_output_path), "-o", str(reviewed_srt_path), "-l", "zh"],
+                directory / "apply_review.log",
+            )
+        except RerunError as exc:
+            raise RerunError(
+                f"复核补丁校验失败（超出驳回范围、版本不匹配或格式无效），原补丁已保留，见 {directory / 'apply_review.log'}"
+            ) from exc
+        reviewed = _parse(reviewed_srt_path)
+    else:
+        try:
+            _run_skill(
+                ["validate-review", str(review_input_path), str(review_output_path), "-l", "zh"],
+                directory / "validate_review.log",
+            )
+        except RerunError as exc:
+            raise RerunError(
+                f"复核产物超出驳回范围或改写源时间轴，原产物已保留，见 {directory / 'validate_review.log'}"
+            ) from exc
+        reviewed = _parse(review_output_path)
+
+    if len(reviewed) != len(source_entries) or any(
+        entry.start != source.start or entry.end != source.end
+        for entry, source in zip(reviewed, source_entries)
+    ):
+        raise RerunError("复核产物超出驳回范围或改写源时间轴")
     merged_translate = _parse(Path(state["merged_translate"]))
     candidate = _replace_selected(merged_translate, source_entries, reviewed)
     candidate_path = directory / "candidate.srt"

@@ -465,8 +465,25 @@ def cmd_apply(conn, episode_id: int, ws: Path, *, repairs: Optional[list[dict]] 
     _register(conn, episode_id, "translate", "srt", ws / "en_zh.srt")
 
     review_ref = _review_call_ref(conn, episode_id)
+    review_row = ledger.get_by_ref(conn, review_ref)
+    review_base_sha256 = sha256_file(ws / "en_zh.srt")
+    legacy_review = (
+        state.get("review_protocol") != "patch_v1"
+        and not (ws / "en_zh_review.patch.json").exists()
+        and (ws / "en_zh_fix.srt").exists()
+        and review_row is not None
+        and review_row["status"] == "success"
+    )
+    if legacy_review:
+        review_protocol = "legacy_srt"
+        review_output = ws / "en_zh_fix.srt"
+    else:
+        review_protocol = "patch_v1"
+        review_output = ws / "en_zh_review.patch.json"
     state["phase"] = "translated"
     state["call_refs"] = {**state.get("call_refs", {}), "review": review_ref}
+    state["review_protocol"] = review_protocol
+    state["review_base_sha256"] = review_base_sha256
     if saved_repairs is not None:
         state["translation_repairs"] = saved_repairs
     _save_state(ws, state)
@@ -474,12 +491,12 @@ def cmd_apply(conn, episode_id: int, ws: Path, *, repairs: Optional[list[dict]] 
 
     return _result("apply", episode_id, ws, phase="translated",
                    next_action="dispatch_review",
-                   instructions=["主代理经 runner dispatch 派发复核（同档强模型）",
-                                 "复核清单为空/过短时主代理必须亲自补查"],
+                   instructions=["主代理经 runner dispatch 派发复核（同档强模型，产出结构化文字补丁）",
+                                 "复核完成后读取补丁文件并写 _context/review_notes.md；补丁为空或过短时主代理须抽查补核"],
                    artifacts={"en_zh": str((ws / "en_zh.srt").resolve())},
                    dispatch={"role": "review",
                              "inputPath": str((ws / "en_zh.srt").resolve()),
-                             "outputPath": str((ws / "en_zh_fix.srt").resolve()),
+                             "outputPath": str(review_output.resolve()),
                              "callRef": review_ref},
                    warnings=warnings)
 
@@ -496,52 +513,61 @@ def cmd_finalize(conn, episode_id: int, ws: Path) -> dict:
     if not review_ref:
         raise OrchestrateError("无复核 call_ref，先完成 apply")
 
-    for f, what in ((ws / "en_zh.srt", "翻译稿"), (ws / "en_zh_fix.srt", "复核稿"),
-                    (_ctx(ws) / "review_notes.md", "review_notes.md")):
-        _require_file(f, what)
-
+    en_zh_srt = _require_file(ws / "en_zh.srt", "翻译稿")
+    review_notes = _require_file(_ctx(ws) / "review_notes.md", "review_notes.md")
     _ledger_success_for(conn, review_ref, "review", episode_id)
 
-    # 复核稿清理 + 校验
-    cl = _run_skill(SRT_TOOLS, ["clean", "-l", TARGET_LANG, str(ws / "en_zh_fix.srt")],
-                    _ctx(ws) / "logs/clean.review.txt")
-    if cl.returncode != 0:
-        raise OrchestrateError("clean 失败")
-    ck = _run_skill(SRT_TOOLS, ["check", str(ws / "en_zh.srt"), str(ws / "en_zh_fix.srt")],
+    expected_base_sha = state.get("review_base_sha256")
+    if expected_base_sha and sha256_file(en_zh_srt) != expected_base_sha:
+        raise OrchestrateError("翻译稿 en_zh.srt 与派发复核时的版本不一致")
+
+    patch_path = ws / "en_zh_review.patch.json"
+    review_srt = ws / "en_zh_fix.srt"
+    use_patch = patch_path.exists() or state.get("review_protocol") == "patch_v1"
+
+    if use_patch:
+        _require_file(patch_path, "复核补丁 en_zh_review.patch.json")
+        ap = _run_skill(
+            SRT_TOOLS,
+            ["apply-review", str(en_zh_srt), str(patch_path), "-o", str(review_srt), "-l", TARGET_LANG],
+            _ctx(ws) / "logs/apply.review.txt",
+        )
+        if ap.returncode != 0:
+            raise OrchestrateError("复核补丁校验失败，原补丁已保留，见 _context/logs/apply.review.txt")
+    else:
+        _require_file(review_srt, "复核稿")
+        vl = _run_skill(
+            SRT_TOOLS,
+            ["validate-review", str(en_zh_srt), str(review_srt), "-o", str(review_srt), "-l", TARGET_LANG],
+            _ctx(ws) / "logs/validate.review.txt",
+        )
+        if vl.returncode != 0:
+            raise OrchestrateError(
+                "旧版复核稿校验失败（条目数、顺序或时间轴与翻译稿不一致），原产物已保留，见 _context/logs/validate.review.txt"
+            )
+
+    ck = _run_skill(SRT_TOOLS, ["check", str(en_zh_srt), str(review_srt)],
                     _ctx(ws) / "logs/check.review.txt")
     if ck.returncode != 0:
-        # 条目数减少且为「复核删除合法条目（停顿/口语废句）」时接受，不强制对齐
-        if "DIFF entry count" in ck.stdout and "->" in ck.stdout:
-            m = re.search(r"entry count: (\d+) -> (\d+)", ck.stdout)
-            if m and int(m.group(2)) < int(m.group(1)):
-                # 复核删除条目是合法编辑（subtitle-rules：无意义口语/停顿可删），时间轴保留原值
-                pass
-            else:
-                raise OrchestrateError("复核稿 check 仍有未解释 DIFF（条目数异常）")
-        else:
-            # 尝试时间轴修复（条目数一致时）
-            ft = _run_skill(SRT_TOOLS, ["check", str(ws / "en_fix.srt"), str(ws / "en_zh_fix.srt"),
-                                        "--fix-timeline"], _ctx(ws) / "logs/fix-timeline.review.txt")
-            ck2 = _run_skill(SRT_TOOLS, ["check", str(ws / "en_fix.srt"), str(ws / "en_zh_fix.srt")],
-                             _ctx(ws) / "logs/check.review-final.txt")
-            if ck2.returncode != 0 and "DIFF entry count" not in ck2.stdout:
-                raise OrchestrateError("复核稿 check 仍有未解释 DIFF")
+        raise OrchestrateError("复核稿 check 检出结构或时间轴差异，见 _context/logs/check.review.txt")
 
     # 重切分 + provenance（split 稿不做对齐 check）
-    rs = _run_skill(SRT_TOOLS, ["resplit", "-l", TARGET_LANG, str(ws / "en_zh_fix.srt"),
+    rs = _run_skill(SRT_TOOLS, ["resplit", "-l", TARGET_LANG, str(review_srt),
                                 "-o", str(ws / "en_zh_split.srt")],
                     _ctx(ws) / "logs/resplit.txt")
     if rs.returncode != 0:
         raise OrchestrateError("resplit 失败")
-    for derived, name in ((ws / "en_zh_fix.srt", "provenance.fix.txt"),
+    for derived, name in ((review_srt, "provenance.fix.txt"),
                           (ws / "en_zh_split.srt", "provenance.split.txt")):
         pv = _run_skill(SRT_TOOLS, ["provenance", str(ws / "en.srt"), str(derived)],
                         _ctx(ws) / f"logs/{name}")
         if pv.returncode != 0:
             raise OrchestrateError(f"provenance 越界: {name}")
 
-    review_artifact_id = _register(conn, episode_id, "review", "srt", ws / "en_zh_fix.srt")
-    _register(conn, episode_id, "review_notes", "md", _ctx(ws) / "review_notes.md")
+    if use_patch:
+        _register(conn, episode_id, "review_patch", "json", patch_path)
+    review_artifact_id = _register(conn, episode_id, "review", "srt", review_srt)
+    _register(conn, episode_id, "review_notes", "md", review_notes)
     split_artifact_id = _register(conn, episode_id, "split", "srt", ws / "en_zh_split.srt")
 
     # 执行层只写共享审核数据契约；审批与后续 override 归 review 领域。

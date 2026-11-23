@@ -3,12 +3,13 @@
 // 模拟场景：
 // - 派发翻译子任务：mockOutput 落盘、pi-ai usage（input/output/cacheRead/cost）随结果回传、父子关联（taskId）
 // - 同 callRef 重复派发：scanTasks 去重，复用既有 taskId，不新建任务
-// - 复核角色子任务同路径跑通（注入不同 usage）
+// - 复核角色子任务：补丁 JSON 落盘与同 callRef 复用，buildSubagentContext 剥离时间轴并绑定 base_sha256 与稳定条目 ID，旧任务保留 SRT 协议
 // - 子任务 call 崩溃后重开存储 resume：失败即终态不自动重跑、产物未写
 // - 生产路径无 model 时明确报错（不静默模拟）
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, existsSync, readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -22,7 +23,7 @@ import {
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 
 import { Runner } from "./runner.ts";
-import { behaviors, type SubagentResult } from "./experiment-subagent.ts";
+import { behaviors, buildSubagentContext, type SubagentResult } from "./experiment-subagent.ts";
 import type { ToolSpec } from "./tool-spec.ts";
 
 const MODEL = { provider: "mock", modelId: "mock-main" };
@@ -172,17 +173,71 @@ test("同 callRef 重复派发：scanTasks 去重复用 taskId", async () => {
   rmSync(dir, { recursive: true, force: true });
 });
 
-test("复核角色子任务同路径跑通（注入不同 usage）", async () => {
+test("复核角色提示剥离时间轴并绑定 base_sha256 与按序条目 ID", () => {
+  const dir = mkdtempSync(join(tmpdir(), "sub-review-ctx-"));
+  const inputPath = join(dir, "en_zh.srt");
+  const refPath = join(dir, "en_fix.srt");
+  const draft =
+    "1\n00:00:01,000 --> 00:00:03,000\n[卡拉格] 第一句\n\n" +
+    "2\n00:00:03,500 --> 00:00:05,500\n[卡拉格] 同区间甲\n\n" +
+    "3\n00:00:03,500 --> 00:00:05,500\n[阿隆索] 同区间乙\n";
+  writeFileSync(inputPath, draft, "utf8");
+  writeFileSync(refPath, "1\n00:00:01,000 --> 00:00:03,000\nOpening.\n", "utf8");
+  const expectedSha = createHash("sha256").update(Buffer.from(draft, "utf8")).digest("hex");
+
+  const ctx = buildSubagentContext({
+    role: "review",
+    inputPath,
+    outputPath: join(dir, "en_zh_review.patch.json"),
+    callRef: "review:9:v1",
+    referenceFiles: [refPath],
+  });
+  const userText = String(ctx.messages[0].content);
+  assert.match(ctx.systemPrompt ?? "", /subtitle_review_patch/);
+  assert.match(ctx.systemPrompt ?? "", /严禁修改、删除、合并、拆分或重排/);
+  assert.ok(userText.includes(`base_sha256: ${expectedSha}`));
+  assert.ok(userText.includes("entry_count: 3"));
+  assert.ok(userText.includes("1\t[卡拉格] 第一句"));
+  assert.ok(userText.includes("2\t[卡拉格] 同区间甲"));
+  assert.ok(userText.includes("3\t[阿隆索] 同区间乙"));
+  // 待复核译文段不包含 SRT 时间轴
+  const draftSection = userText.split("待复核译文（格式为")[1] ?? "";
+  assert.equal(draftSection.includes("-->"), false);
+
+  const legacy = buildSubagentContext({
+    role: "review",
+    inputPath,
+    outputPath: join(dir, "reviewed.srt"),
+    callRef: "review:9:v1",
+    referenceFiles: [refPath],
+  });
+  assert.match(legacy.systemPrompt ?? "", /只输出完整 SRT/);
+  assert.ok(String(legacy.messages[0].content).includes(draft));
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("复核角色子任务落盘补丁 JSON 并支持同 callRef 复用", async () => {
   const dir = mkdtempSync(join(tmpdir(), "sub-test-"));
   const { faux, models } = makeFaux();
   const log: Array<{ callRef: string; taskId: string; reused: boolean }> = [];
-  behaviors.set("ref-r1", { mockOutput: "[review] 复核稿\n", mockUsage: mockUsage(800, 200), attempts: 0 });
+  const patchJson = JSON.stringify({
+    format: "subtitle_review_patch",
+    version: 1,
+    base_sha256: "a".repeat(64),
+    entry_count: 2,
+    edits: [{ id: 1, text: "[卡拉格] 复核修正" }],
+  });
+  behaviors.set("ref-r1", { mockOutput: patchJson, mockUsage: mockUsage(800, 200), attempts: 0 });
+  const args = {
+    role: "review",
+    inputPath: join(dir, "en_zh.srt"),
+    outputPath: join(dir, "en_zh_review.patch.json"),
+    callRef: "ref-r1",
+  };
 
   faux.setResponses([
-    fauxAssistantMessage(
-      [fauxToolCall("experiment.dispatch", dispatchArgs(dir, "review", "ref-r1"))],
-      { stopReason: "toolUse" },
-    ),
+    fauxAssistantMessage([fauxToolCall("experiment.dispatch", args)], { stopReason: "toolUse" }),
+    fauxAssistantMessage([fauxToolCall("experiment.dispatch", args)], { stopReason: "toolUse" }),
     fauxAssistantMessage([fauxText("done")]),
   ]);
 
@@ -192,11 +247,15 @@ test("复核角色子任务同路径跑通（注入不同 usage）", async () =>
     model: MODEL,
     tools: [dispatchTool(log)],
   });
-  const out = await runner.submit(BACKGROUND_CONTEXT, "复核译文");
+  const out = await runner.submit(BACKGROUND_CONTEXT, "复核译文并验证重复调用复用");
   await runner.close(BACKGROUND_CONTEXT);
 
   assert.equal(out.status, "done");
-  assert.ok(existsSync(join(dir, "review.srt")));
+  assert.ok(existsSync(join(dir, "en_zh_review.patch.json")));
+  assert.equal(readFileSync(join(dir, "en_zh_review.patch.json"), "utf8"), patchJson);
+  assert.equal(log.length, 2);
+  assert.equal(log[0].reused, false);
+  assert.equal(log[1].reused, true);
   assert.equal(behaviors.get("ref-r1")?.attempts, 1);
   behaviors.delete("ref-r1");
   rmSync(dir, { recursive: true, force: true });

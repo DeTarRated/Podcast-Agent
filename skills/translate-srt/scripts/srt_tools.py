@@ -11,6 +11,8 @@
   python srt_tools.py split in.srt -o out.srt       # 把多句粘连的超长条目按句末标点拆成一句一条(翻译前用)
   python srt_tools.py normalize in.srt -o out.srt   # 解析+行合并+时间轴校验+重编号(修正阶段用)
   python srt_tools.py apply base.srt trans.txt -o out.srt -l <lang>  # 把「编号<TAB>译文」贴回 base 的时间轴
+  python srt_tools.py apply-review base.srt patch.json -o out.srt -l <lang>  # 校验结构化复核补丁并从 base 复制时间轴合成复核稿
+  python srt_tools.py validate-review base.srt review.srt [-o out.srt] -l <lang>  # 严格校验旧版 SRT 复核稿与 base 条目/时间轴一致
   python srt_tools.py clean in.srt -o out.srt -l <lang>  # normalize + 标点规范化(译文阶段用; -l 决定标点风格)
   python srt_tools.py resplit in.srt -o out.srt -l <lang>  # 把整句译文切回观看用分条(交付前用)
   python srt_tools.py check base.srt target.srt     # 对比条目数/时间轴/漏译(第 4、5 步完成标准)
@@ -18,7 +20,9 @@
   python srt_tools.py --self-test
 """
 import argparse
+import hashlib
 import json
+import os
 import re
 import shutil
 import sys
@@ -649,6 +653,227 @@ def apply_translation(base_path, trans_path, out_path, lang=None, *, diagnostics
     return 0
 
 
+REVIEW_PATCH_FORMAT = "subtitle_review_patch"
+REVIEW_PATCH_VERSION = 1
+REVIEW_PATCH_REQUIRED_KEYS = frozenset({"format", "version", "base_sha256", "entry_count", "edits"})
+REVIEW_PATCH_ALLOWED_KEYS = REVIEW_PATCH_REQUIRED_KEYS | frozenset({"notes", "summary"})
+REVIEW_EDIT_REQUIRED_KEYS = frozenset({"id", "text"})
+REVIEW_EDIT_ALLOWED_KEYS = REVIEW_EDIT_REQUIRED_KEYS | frozenset({"reason", "type"})
+STRICT_TIME_RE = re.compile(
+    r"^(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})\s*-->\s*(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})$"
+)
+CODE_FENCE_RE = re.compile(r"^```(?:json)?[ \t]*\n(.*?)\n```$", re.DOTALL)
+
+
+def _atomic_write_text(out_path, content):
+    out = Path(out_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{out.name}.", suffix=".tmp", dir=str(out.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(content)
+        os.replace(tmp_name, out)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _parse_strict_srt(text):
+    """严格解析 SRT：按文件原序返回条目，允许相同时间区间，拒绝空块、畸形块与非法时间戳。"""
+    normalized = text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not normalized:
+        raise ValueError("empty SRT")
+    entries = []
+    for block_no, block in enumerate(re.split(r"\n[ \t]*\n", normalized), 1):
+        lines = block.split("\n")
+        if len(lines) < 3 or not lines[0].strip().isdigit():
+            raise ValueError(f"malformed SRT block #{block_no}")
+        m = STRICT_TIME_RE.match(lines[1].strip())
+        if not m:
+            raise ValueError(f"invalid SRT timestamp at block #{block_no}")
+        h1, m1, s1, ms1, h2, m2, s2, ms2 = m.groups()
+        if int(m1) >= 60 or int(s1) >= 60 or int(m2) >= 60 or int(s2) >= 60:
+            raise ValueError(f"out-of-range SRT timestamp at block #{block_no}")
+        start, end = _ms(h1, m1, s1, ms1), _ms(h2, m2, s2, ms2)
+        if end < start:
+            raise ValueError(f"inverted SRT range at block #{block_no}")
+        content = [line.strip() for line in lines[2:] if line.strip()]
+        if not content:
+            raise ValueError(f"empty SRT text at block #{block_no}")
+        entries.append({"start": start, "end": end, "text": _join_lines(content)})
+    return entries
+
+
+def _loads_strict_json_object(raw_text):
+    """解析单个 JSON object；拒绝重复键、截断文本与围栏外杂文。"""
+    text = raw_text.lstrip("\ufeff").strip()
+    if not text:
+        raise ValueError("empty patch output")
+    if text.startswith("```"):
+        fence = CODE_FENCE_RE.match(text)
+        if not fence:
+            raise ValueError("unclosed or malformed markdown code fence")
+        text = fence.group(1).strip()
+
+    def reject_duplicate_keys(pairs):
+        obj = {}
+        for k, v in pairs:
+            if k in obj:
+                raise ValueError(f"duplicate JSON key: {k}")
+            obj[k] = v
+        return obj
+
+    try:
+        parsed = json.loads(text, object_pairs_hook=reject_duplicate_keys)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"invalid or truncated JSON: {exc.msg}") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError("patch root must be a JSON object")
+    return parsed
+
+
+def apply_review_patch(base_path, patch_path, out_path, lang=None):
+    """校验结构化复核补丁并从 base 复制时间轴与顺序合成复核稿。失败不写 out_path。"""
+    base_file = Path(base_path)
+    patch_file = Path(patch_path)
+    try:
+        base_bytes = base_file.read_bytes()
+        base_sha256 = hashlib.sha256(base_bytes).hexdigest()
+        base_entries = _parse_strict_srt(base_bytes.decode("utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        print(f"ERROR invalid base SRT: {exc}")
+        return 1
+
+    try:
+        patch_raw = patch_file.read_text(encoding="utf-8")
+        patch = _loads_strict_json_object(patch_raw)
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        print(f"ERROR invalid review patch: {exc}")
+        return 1
+
+    keys = set(patch.keys())
+    missing_keys = sorted(REVIEW_PATCH_REQUIRED_KEYS - keys)
+    extra_keys = sorted(keys - REVIEW_PATCH_ALLOWED_KEYS)
+    if missing_keys or extra_keys:
+        print(f"ERROR invalid patch keys: missing={missing_keys}, extra={extra_keys}")
+        return 1
+    if patch["format"] != REVIEW_PATCH_FORMAT:
+        print(f"ERROR unsupported patch format: {patch['format']!r}")
+        return 1
+    if type(patch["version"]) is not int or patch["version"] != REVIEW_PATCH_VERSION:
+        print(f"ERROR unsupported patch version: {patch['version']!r}")
+        return 1
+    patch_sha = patch["base_sha256"]
+    if not isinstance(patch_sha, str) or patch_sha.strip().lower() != base_sha256:
+        print(f"ERROR base_sha256 mismatch: expected {base_sha256}, got {patch_sha!r}")
+        return 1
+    if type(patch["entry_count"]) is not int or patch["entry_count"] != len(base_entries):
+        print(f"ERROR entry_count mismatch: expected {len(base_entries)}, got {patch['entry_count']!r}")
+        return 1
+    edits = patch["edits"]
+    if not isinstance(edits, list):
+        print("ERROR edits must be a JSON array")
+        return 1
+    if "summary" in patch and not isinstance(patch["summary"], str):
+        print("ERROR summary must be a string")
+        return 1
+    if "notes" in patch:
+        if not isinstance(patch["notes"], list) or any(
+            not isinstance(note, (str, dict)) for note in patch["notes"]
+        ):
+            print("ERROR notes must be a JSON array of strings or objects")
+            return 1
+
+    style = _style_for(lang)
+    replacements = {}
+    for pos, edit in enumerate(edits, 1):
+        if not isinstance(edit, dict):
+            print(f"ERROR edit #{pos} must be a JSON object")
+            return 1
+        ekeys = set(edit.keys())
+        if not REVIEW_EDIT_REQUIRED_KEYS.issubset(ekeys) or not ekeys.issubset(REVIEW_EDIT_ALLOWED_KEYS):
+            print(f"ERROR edit #{pos} has invalid keys: {sorted(ekeys)}")
+            return 1
+        entry_id = edit["id"]
+        if type(entry_id) is not int or entry_id < 1 or entry_id > len(base_entries):
+            print(f"ERROR edit #{pos} id out of range 1..{len(base_entries)}: {entry_id!r}")
+            return 1
+        if entry_id in replacements:
+            print(f"ERROR duplicate edit id: #{entry_id}")
+            return 1
+        text = edit["text"]
+        if not isinstance(text, str) or not text.strip() or "\n" in text or "\r" in text:
+            print(f"ERROR edit #{entry_id} text must be a nonempty single-line string")
+            return 1
+        if TIME_RE.search(text):
+            print(f"ERROR edit #{entry_id} text must not contain SRT timestamps")
+            return 1
+        for opt_key in ("reason", "type"):
+            if opt_key in edit and not isinstance(edit[opt_key], str):
+                print(f"ERROR edit #{entry_id} {opt_key} must be a string")
+                return 1
+        cleaned = clean_text(text, style)
+        if not _split_speaker(cleaned)[1].strip():
+            print(f"ERROR edit #{entry_id} text is empty after clean")
+            return 1
+        replacements[entry_id] = cleaned
+
+    synthesized = []
+    for index, base_entry in enumerate(base_entries, 1):
+        text = replacements.get(index, base_entry["text"])
+        if not _split_speaker(text)[1].strip():
+            print(f"ERROR base entry #{index} has empty body")
+            return 1
+        synthesized.append({"start": base_entry["start"], "end": base_entry["end"], "text": text})
+
+    _atomic_write_text(out_path, serialize(synthesized))
+    print(f"OK: applied {len(replacements)} edit(s) across {len(synthesized)} entries -> {out_path}")
+    print("  timeline and order copied verbatim from base")
+    return 0
+
+
+def validate_legacy_review(base_path, review_path, out_path=None, lang=None):
+    """严格校验旧版整份 SRT 复核稿：条目数、顺序、每条起止时间必须与 base 完全一致。失败不改任何文件。"""
+    try:
+        base_entries = _parse_strict_srt(Path(base_path).read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError) as exc:
+        print(f"ERROR invalid base SRT: {exc}")
+        return 1
+    try:
+        review_entries = _parse_strict_srt(Path(review_path).read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError) as exc:
+        print(f"ERROR invalid legacy review SRT: {exc}")
+        return 1
+
+    if len(review_entries) != len(base_entries):
+        print(f"ERROR legacy review entry count mismatch: {len(base_entries)} -> {len(review_entries)}")
+        return 1
+
+    style = _style_for(lang)
+    cleaned_entries = []
+    for index, (base_entry, rev_entry) in enumerate(zip(base_entries, review_entries), 1):
+        if rev_entry["start"] != base_entry["start"] or rev_entry["end"] != base_entry["end"]:
+            print(
+                f"ERROR legacy review timeline mismatch at #{index}: "
+                f"{_fmt(base_entry['start'])}-->{_fmt(base_entry['end'])} != "
+                f"{_fmt(rev_entry['start'])}-->{_fmt(rev_entry['end'])}"
+            )
+            return 1
+        cleaned = clean_text(rev_entry["text"], style)
+        if not _split_speaker(cleaned)[1].strip():
+            print(f"ERROR legacy review entry #{index} is empty after clean")
+            return 1
+        cleaned_entries.append({"start": base_entry["start"], "end": base_entry["end"], "text": cleaned})
+
+    if out_path:
+        _atomic_write_text(out_path, serialize(cleaned_entries))
+    print(f"OK: legacy review SRT aligned ({len(cleaned_entries)} entries)")
+    return 0
+
+
 def provenance(orig_path, derived_path):
     """报告 derived 的时间点里哪些来自原始 ASR、哪些是脚本插值出来的。返回 0=插值都在区间内,1=有越界。
 
@@ -1265,6 +1490,77 @@ def self_test():
         assert [e["text"] for e in parse(shifted.read_text(encoding="utf-8"))] == ["今天的", "词"]  # 译文没被动
         assert check(str(base), str(short), fix_timeline=True) == 1  # 条目数不一致时拒绝修
         assert check(str(base), str(base)) == 0  # 全同 -> 仅 NOTE 提示漏译,不算失败
+    # apply-review & validate-review: 复核补丁合成与旧版 SRT 严格校验
+    with tempfile.TemporaryDirectory() as d:
+        base = Path(d) / "en_zh.srt"
+        base.write_text(
+            "1\n00:00:01,000 --> 00:00:03,000\n卡拉格: 第一句\n\n"
+            "2\n00:00:03,000 --> 00:00:05,000\n卡拉格: 同时间甲\n\n"
+            "3\n00:00:03,000 --> 00:00:05,000\n阿隆索: 同时间乙\n",
+            encoding="utf-8",
+        )
+        base_sha = hashlib.sha256(base.read_bytes()).hexdigest()
+        patch = Path(d) / "patch.json"
+        out = Path(d) / "en_zh_fix.srt"
+
+        # 合法文字修改：精确命中相同时间区间的不同条目，保留其余译文与时间轴
+        patch.write_text(json.dumps({
+            "format": REVIEW_PATCH_FORMAT, "version": 1, "base_sha256": base_sha, "entry_count": 3,
+            "edits": [{"id": 3, "text": "阿隆索: 同时间乙已修正。"}],
+        }, ensure_ascii=False), encoding="utf-8")
+        assert apply_review_patch(str(base), str(patch), str(out), "zh") == 0
+        parsed_out = _parse_strict_srt(out.read_text(encoding="utf-8"))
+        assert [(e["start"], e["end"], e["text"]) for e in parsed_out] == [
+            (1000, 3000, "卡拉格: 第一句"),
+            (3000, 5000, "卡拉格: 同时间甲"),
+            (3000, 5000, "阿隆索: 同时间乙已修正"),
+        ]
+
+        # 合法空补丁
+        patch.write_text(json.dumps({
+            "format": REVIEW_PATCH_FORMAT, "version": 1, "base_sha256": base_sha, "entry_count": 3,
+            "edits": [],
+        }, ensure_ascii=False), encoding="utf-8")
+        assert apply_review_patch(str(base), str(patch), str(out), "zh") == 0
+        assert _parse_strict_srt(out.read_text(encoding="utf-8")) == _parse_strict_srt(base.read_text(encoding="utf-8"))
+
+        # 非法补丁均拒绝且不写出产物
+        out.unlink()
+        invalid_payloads = [
+            "",  # 空文件
+            '{"format":"subtitle_review_patch","version":1',  # 截断 JSON
+            '```json\n{"format":"subtitle_review_patch","version":1,"base_sha256":"' + base_sha + '","entry_count":3,"edits":[]}',  # 未闭合围栏
+            '说明文字\n' + json.dumps({"format": REVIEW_PATCH_FORMAT, "version": 1, "base_sha256": base_sha, "entry_count": 3, "edits": []}),  # 夹杂说明
+            json.dumps({"format": REVIEW_PATCH_FORMAT, "version": 1, "base_sha256": "0" * 64, "entry_count": 3, "edits": []}),  # 错哈希
+            json.dumps({"format": REVIEW_PATCH_FORMAT, "version": 1, "base_sha256": base_sha, "entry_count": 2, "edits": []}),  # 错条目数
+            json.dumps({"format": REVIEW_PATCH_FORMAT, "version": 1, "base_sha256": base_sha, "entry_count": 3, "edits": [{"id": 2, "text": "甲"}, {"id": 2, "text": "乙"}]}),  # 重复 ID
+            json.dumps({"format": REVIEW_PATCH_FORMAT, "version": 1, "base_sha256": base_sha, "entry_count": 3, "edits": [{"id": 4, "text": "越界"}]}),  # 未知 ID
+            json.dumps({"format": REVIEW_PATCH_FORMAT, "version": 1, "base_sha256": base_sha, "entry_count": 3, "edits": [{"id": True, "text": "布尔"}]}),  # 布尔 ID
+            json.dumps({"format": REVIEW_PATCH_FORMAT, "version": 1, "base_sha256": base_sha, "entry_count": 3, "edits": [{"id": 1, "text": "卡拉格: 。"}]}),  # 清理后为空
+            json.dumps({"format": REVIEW_PATCH_FORMAT, "version": 1, "base_sha256": base_sha, "entry_count": 3, "edits": [{"id": 1, "text": "第一行\n第二行"}]}),  # 换行注入
+            json.dumps({"format": REVIEW_PATCH_FORMAT, "version": 1, "base_sha256": base_sha, "entry_count": 3, "edits": [{"id": 1, "text": "改", "start": 0}]}),  # 时间轴字段
+            json.dumps({"format": REVIEW_PATCH_FORMAT, "version": 1, "base_sha256": base_sha, "entry_count": 3, "edits": [{"id": 1, "text": "改", "delete": True}]}),  # 删除字段
+        ]
+        for payload in invalid_payloads:
+            patch.write_text(payload, encoding="utf-8")
+            assert apply_review_patch(str(base), str(patch), str(out), "zh") == 1
+            assert not out.exists()
+
+        # 旧版 SRT 严格校验：完全对齐通过；少条/重排/改时间轴均拒绝且保留原文件
+        legacy = Path(d) / "legacy.srt"
+        legacy.write_text(base.read_text(encoding="utf-8").replace("第一句", "第一句修改。"), encoding="utf-8")
+        assert validate_legacy_review(str(base), str(legacy), str(legacy), "zh") == 0
+        assert "第一句修改" in legacy.read_text(encoding="utf-8")
+
+        for bad_srt in (
+            "1\n00:00:01,000 --> 00:00:03,000\n少条\n",  # 少条
+            "1\n00:00:03,000 --> 00:00:05,000\n重排\n\n2\n00:00:01,000 --> 00:00:03,000\n重排\n\n3\n00:00:03,000 --> 00:00:05,000\n重排\n",  # 重排
+            "1\n00:00:01,000 --> 00:00:03,500\n移动时间点\n\n2\n00:00:03,000 --> 00:00:05,000\n甲\n\n3\n00:00:03,000 --> 00:00:05,000\n乙\n",  # 改时间轴
+            "not an srt at all",  # 损坏
+        ):
+            legacy.write_text(bad_srt, encoding="utf-8")
+            assert validate_legacy_review(str(base), str(legacy), str(legacy), "zh") == 1
+            assert legacy.read_text(encoding="utf-8") == bad_srt  # 原产物原样保留
     print("self-test OK")
 
 
@@ -1275,10 +1571,10 @@ def main():
             stream.reconfigure(encoding="utf-8", errors="replace")
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("mode", choices=["init", "stats", "speakers", "merge", "split", "normalize", "clean",
-                                     "apply", "resplit", "check", "provenance"],
+                                     "apply", "apply-review", "validate-review", "resplit", "check", "provenance"],
                     nargs="?")
     ap.add_argument("input", nargs="?")
-    ap.add_argument("input2", nargs="?", help="check 的第二个文件(target);apply 的译文文本")
+    ap.add_argument("input2", nargs="?", help="check 的第二个文件(target);apply 的译文文本;apply-review 的补丁 JSON;validate-review 的旧版复核 SRT")
     ap.add_argument("-o", "--output")
     ap.add_argument("-l", "--lang", help=f"语言(ISO 639-1,如 zh/ja/en)。决定 clean 的标点风格与 resplit 的行宽:cjk=逗号转空格/{CJK_LINE_WIDTH} 列,其余=保留句中标点/{LATIN_LINE_WIDTH} 列。clean/resplit 传目标语言,stats/split 作用于原文、传原文语言")
     ap.add_argument("--max-gap", type=float, default=2.0, help="merge: 超过该静音秒数就不再合并(默认 2.0)")
@@ -1320,6 +1616,16 @@ def main():
             ap.error("apply needs -o <out.srt> (it never overwrites the base)")
         return sys.exit(apply_translation(args.input, args.input2, args.output, args.lang,
                                           diagnostics=args.diagnostics, repairs=args.repairs))
+    if args.mode == "apply-review":
+        if not args.input2:
+            ap.error("apply-review needs two files: apply-review <base.srt> <patch.json>")
+        if not args.output:
+            ap.error("apply-review needs -o <out.srt> (it never overwrites the base)")
+        return sys.exit(apply_review_patch(args.input, args.input2, args.output, args.lang))
+    if args.mode == "validate-review":
+        if not args.input2:
+            ap.error("validate-review needs two files: validate-review <base.srt> <review.srt>")
+        return sys.exit(validate_legacy_review(args.input, args.input2, args.output, args.lang))
     if args.mode == "speakers":
         if args.map and args.drop:
             ap.error("--map and --drop are mutually exclusive")

@@ -1,7 +1,7 @@
 // 主线驱动：派发复核子代理（真实 DeepSeek v4-pro，同档强模型）。
 //
 // 主 conversation 用 deepseek-v4-pro；复核子代理对照 en_fix.srt 与 en_zh.srt，
-// 产出 en_zh_fix.srt + review_notes.md。账本 intent/outcome 由 dispatch 写入。
+// 产出结构化文字补丁 en_zh_review.patch.json。账本 intent/outcome 由 dispatch 写入。
 // 人工可执行的真实付费入口：与所有调度入口共享运行锁并受暂停标记约束。
 import { spawn } from "node:child_process";
 
@@ -34,7 +34,7 @@ const reviewTool: ToolSpec = {
     const r = await extras!.dispatch!({
       role: "review",
       inputPath: resolve(ws, "en_zh.srt"),
-      outputPath: resolve(ws, "en_zh_fix.srt"),
+      outputPath: resolve(ws, "en_zh_review.patch.json"),
       callRef: "review:1:v1",
       model: { provider: rProvider, modelId: rModel },
       contextFiles: [
@@ -53,7 +53,7 @@ const reviewTool: ToolSpec = {
     });
     const result = r.result as { usage: { input: number; output: number; costTotal: number } };
     return {
-      text: `复核完成 → en_zh_fix.srt（reused=${r.reused}，input=${result.usage.input}，output=${result.usage.output}，cost=$${result.usage.costTotal}）`,
+      text: `复核完成 → en_zh_review.patch.json（reused=${r.reused}，input=${result.usage.input}，output=${result.usage.output}，cost=$${result.usage.costTotal}）`,
     };
   },
 };

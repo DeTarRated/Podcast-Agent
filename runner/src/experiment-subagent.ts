@@ -4,6 +4,7 @@
 // 写产物（create-only）→ 回传真实 usage（pi-ai input/output/cacheRead/cost）。
 // 翻译/复核角色对应 skill roles.md 约束；调研角色查 gaps.md。
 // behaviors 表仅供测试注入模拟行为（崩溃/用量），生产路径为空即真实调用。
+import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 
@@ -17,7 +18,7 @@ export interface SubagentInput {
   role: "translate" | "review" | "research" | "highlights";
   /** 主输入文件（en_fix.srt / en_zh.srt / gaps.md） */
   inputPath: string;
-  /** 产物输出路径（en_zh.txt / en_zh_fix.srt / research/01-gaps.md） */
+  /** 产物输出路径（en_zh.txt / en_zh_review.patch.json / research/01-gaps.md） */
   outputPath: string;
   /** 幂等键：同 role + inputPath 只允许一个活任务 */
   callRef: string;
@@ -65,8 +66,13 @@ const ROLE_PROMPTS: Record<string, string> = {
     "一一对应、不合并不拆条、不增删、不写时间轴、译文内不换行不空行。" +
     "说话人前缀按术语表译，专名遵循术语表，语域遵循简报风格基调，长句在语义停顿处加逗号，数字不用千位分隔符。",
   review:
-    "你是字幕复核。对照原文基准与译文，检出并修正漏译、错译、术语不一致、说话人前缀丢失或译名不一致、语体错位。" +
-    "输出修正后的完整译文（保持编号与时间轴），并附复核说明。",
+    "你是字幕复核。对照原文基准与待复核译文，检出并修正漏译、错译、术语不一致、说话人前缀丢失或译名不一致、语体错位。\n" +
+    "【输出格式硬性要求】你只能提交文字修改补丁，严禁修改、删除、合并、拆分或重排任何条目与时间轴。\n" +
+    "只输出一个 JSON object，不要 Markdown 代码块或任何解释文字，结构严格如下：\n" +
+    '{"format":"subtitle_review_patch","version":1,"base_sha256":"<与输入提供的base_sha256完全一致>","entry_count":<与输入提供的entry_count完全一致>,"edits":[{"id":12,"text":"修改后的单行中文译文"}],"notes":[{"id":12,"type":"术语","reason":"简短说明"}]}\n' +
+    "规则：未列在 edits 中的条目原样保留；若无需修改，输出 edits 为空数组 []；" +
+    "每条 edit 只能包含 id（正整数，来自输入条目编号）和 text（非空单行中文译文，不得换行，不得包含时间轴，保留应有的说话人前缀）；" +
+    "禁止重复 id、禁止编造或越界 id、禁止空译文、禁止输出时间轴字段或删除操作。",
   research:
     "你是补缺调研。只查 gaps.md 里列出的缺口，每项给出译名建议与来源 URL，不发散。",
   highlights:
@@ -92,36 +98,65 @@ export const behaviors = new Map<string, SimulatedBehavior & { attempts: number 
 export function buildSubagentContext(input: SubagentInput): ModelContext {
   const contextParts = (input.contextFiles ?? [])
     .map((f) => `=== ${f} ===\n${readFileSync(f, "utf8")}`);
-  const sourceText = readFileSync(input.inputPath, "utf8");
+  const sourceBytes = readFileSync(input.inputPath);
+  const sourceText = sourceBytes.toString("utf8");
+  const baseSha256 = createHash("sha256").update(sourceBytes).digest("hex");
   const references = (input.referenceFiles ?? [])
     .map((f) => `=== 参考 ${f} ===\n${readFileSync(f, "utf8")}`)
     .join("\n\n");
 
-  const systemPrompt = ROLE_PROMPTS[input.role] + (contextParts.length
+  // 旧的在途任务仍可能持有 .srt 输出路径，保留其产物格式，由 finalize 做对齐校验。
+  const legacyReview = input.role === "review" && input.outputPath.endsWith(".srt");
+  const rolePrompt = legacyReview
+    ? "你是字幕复核。对照原文基准与译文修正漏译、错译、术语与说话人标注。只输出完整 SRT，保留每条编号、顺序和起止时间。"
+    : ROLE_PROMPTS[input.role];
+  const systemPrompt = rolePrompt + (contextParts.length
     ? "\n\n以下是你必须先读的规范与上下文：\n" + contextParts.join("\n\n")
     : "");
 
-  // 翻译角色：把 SRT 转成「编号<TAB>原文」（剥离时间轴），模型只输出译文
-  const toTabbed = (srt: string): string => {
-    const blocks = srt.trim().split(/\n\s*\n/);
-    const lines: string[] = [];
-    for (const b of blocks) {
-      const rows = b.split("\n");
-      if (rows.length >= 3 && /^\d+$/.test(rows[0].trim())) {
-        const text = rows.slice(2).join(" ").trim();
-        lines.push(`${rows[0].trim()}\t${text}`);
-      }
+  // 按 SRT 原顺序解析条目并剥离时间轴，赋予在当前输入版本内稳定的 1..N 条目 ID
+  const parseSrtEntries = (srt: string): Array<{ id: number; text: string }> => {
+    const normalized = srt.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n").replace(/\r/g, "\n").trim();
+    if (!normalized) return [];
+    const blocks = normalized.split(/\n[ \t]*\n/);
+    const entries: Array<{ id: number; text: string }> = [];
+    const timeLine = /^\d{1,2}:\d{2}:\d{2}[,.]\d{1,3}\s*-->\s*\d{1,2}:\d{2}:\d{2}[,.]\d{1,3}$/;
+    for (const block of blocks) {
+      const rows = block.split("\n");
+      const timeIndex = rows.findIndex((row) => timeLine.test(row.trim()));
+      if (timeIndex < 0) continue;
+      const text = rows.slice(timeIndex + 1).map((row) => row.trim()).filter(Boolean).join(" ");
+      if (!text) continue;
+      entries.push({ id: entries.length + 1, text });
     }
-    return lines.join("\n");
+    return entries;
   };
 
-  const userContent = input.role === "translate"
-    ? `翻译以下条目为简体中文（输入为「编号<TAB>原文」，输出「编号<TAB>译文」）：\n\n${toTabbed(sourceText)}`
-    : input.role === "review"
-      ? `原文基准与参考：\n${references}\n\n待复核译文：\n${sourceText}`
-      : input.role === "highlights"
-        ? `节目元数据与参考：\n${references}\n\n已批准字幕：\n${sourceText}`
-        : `调研以下缺口：\n${sourceText}`;
+  // 翻译角色：把 SRT 转成「编号<TAB>原文」（剥离时间轴），模型只输出译文
+  const toTabbed = (srt: string): string => {
+    const entries = parseSrtEntries(srt);
+    return entries.map((entry) => `${entry.id}\t${entry.text}`).join("\n");
+  };
+
+  let userContent: string;
+  if (input.role === "translate") {
+    userContent = `翻译以下条目为简体中文（输入为「编号<TAB>原文」，输出「编号<TAB>译文」）：\n\n${toTabbed(sourceText)}`;
+  } else if (legacyReview) {
+    userContent = `原文基准与参考：\n${references}\n\n待复核译文：\n${sourceText}`;
+  } else if (input.role === "review") {
+    const reviewEntries = parseSrtEntries(sourceText);
+    const reviewBody = reviewEntries.length > 0
+      ? reviewEntries.map((entry) => `${entry.id}\t${entry.text}`).join("\n")
+      : sourceText;
+    userContent =
+      `原文基准与参考：\n${references}\n\n` +
+      `待复核译文版本信息（补丁 JSON 必须原样回填）：\nbase_sha256: ${baseSha256}\nentry_count: ${reviewEntries.length}\n\n` +
+      `待复核译文（格式为「条目ID<TAB>当前译文」，只输出需要修改的条目补丁 JSON）：\n${reviewBody}`;
+  } else if (input.role === "highlights") {
+    userContent = `节目元数据与参考：\n${references}\n\n已批准字幕：\n${sourceText}`;
+  } else {
+    userContent = `调研以下缺口：\n${sourceText}`;
+  }
 
   return { systemPrompt, messages: [{ role: "user", content: userContent, timestamp: Date.now() }] };
 }
