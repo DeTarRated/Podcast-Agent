@@ -9,7 +9,7 @@ import { dirname, resolve } from "node:path";
 
 import { tagBudgetCall } from "./model-budget.ts";
 import { defineTask } from "@earendil-works/pi-durable";
-import type { Model } from "@earendil-works/pi-ai";
+import type { Context as ModelContext, Model } from "@earendil-works/pi-ai";
 
 const REPO_ROOT = resolve(import.meta.dirname, "../..");
 
@@ -89,6 +89,43 @@ export interface SimulatedBehavior {
 
 export const behaviors = new Map<string, SimulatedBehavior & { attempts: number }>();
 
+export function buildSubagentContext(input: SubagentInput): ModelContext {
+  const contextParts = (input.contextFiles ?? [])
+    .map((f) => `=== ${f} ===\n${readFileSync(f, "utf8")}`);
+  const sourceText = readFileSync(input.inputPath, "utf8");
+  const references = (input.referenceFiles ?? [])
+    .map((f) => `=== 参考 ${f} ===\n${readFileSync(f, "utf8")}`)
+    .join("\n\n");
+
+  const systemPrompt = ROLE_PROMPTS[input.role] + (contextParts.length
+    ? "\n\n以下是你必须先读的规范与上下文：\n" + contextParts.join("\n\n")
+    : "");
+
+  // 翻译角色：把 SRT 转成「编号<TAB>原文」（剥离时间轴），模型只输出译文
+  const toTabbed = (srt: string): string => {
+    const blocks = srt.trim().split(/\n\s*\n/);
+    const lines: string[] = [];
+    for (const b of blocks) {
+      const rows = b.split("\n");
+      if (rows.length >= 3 && /^\d+$/.test(rows[0].trim())) {
+        const text = rows.slice(2).join(" ").trim();
+        lines.push(`${rows[0].trim()}\t${text}`);
+      }
+    }
+    return lines.join("\n");
+  };
+
+  const userContent = input.role === "translate"
+    ? `翻译以下条目为简体中文（输入为「编号<TAB>原文」，输出「编号<TAB>译文」）：\n\n${toTabbed(sourceText)}`
+    : input.role === "review"
+      ? `原文基准与参考：\n${references}\n\n待复核译文：\n${sourceText}`
+      : input.role === "highlights"
+        ? `节目元数据与参考：\n${references}\n\n已批准字幕：\n${sourceText}`
+        : `调研以下缺口：\n${sourceText}`;
+
+  return { systemPrompt, messages: [{ role: "user", content: userContent, timestamp: Date.now() }] };
+}
+
 async function runSubagent(
   input: SubagentInput,
   models: {
@@ -125,45 +162,6 @@ async function runSubagent(
     throw new Error(`模型未配置: ${input.model.provider}/${input.model.modelId}`);
   }
 
-  // 读规范与上下文（skill 约定：子代理先 Read 再动手）
-  const contextParts: string[] = [];
-  for (const f of input.contextFiles ?? []) {
-    if (existsSync(f)) {
-      contextParts.push(`=== ${f} ===\n${readFileSync(f, "utf8")}`);
-    }
-  }
-  const sourceText = readFileSync(input.inputPath, "utf8");
-  const references = (input.referenceFiles ?? [])
-    .filter((f) => existsSync(f))
-    .map((f) => `=== 参考 ${f} ===\n${readFileSync(f, "utf8")}`)
-    .join("\n\n");
-
-  const systemPrompt = ROLE_PROMPTS[input.role] + (contextParts.length
-    ? "\n\n以下是你必须先读的规范与上下文：\n" + contextParts.join("\n\n")
-    : "");
-
-  // 翻译角色：把 SRT 转成「编号<TAB>原文」（剥离时间轴），模型只输出译文
-  const toTabbed = (srt: string): string => {
-    const blocks = srt.trim().split(/\n\s*\n/);
-    const lines: string[] = [];
-    for (const b of blocks) {
-      const rows = b.split("\n");
-      if (rows.length >= 3 && /^\d+$/.test(rows[0].trim())) {
-        const text = rows.slice(2).join(" ").trim();
-        lines.push(`${rows[0].trim()}\t${text}`);
-      }
-    }
-    return lines.join("\n");
-  };
-
-  const userContent = input.role === "translate"
-    ? `翻译以下条目为简体中文（输入为「编号<TAB>原文」，输出「编号<TAB>译文」）：\n\n${toTabbed(sourceText)}`
-    : input.role === "review"
-      ? `原文基准与参考：\n${references}\n\n待复核译文：\n${sourceText}`
-      : input.role === "highlights"
-        ? `节目元数据与参考：\n${references}\n\n已批准字幕：\n${sourceText}`
-        : `调研以下缺口：\n${sourceText}`;
-
   if (!input.ledger && input.model.provider !== "mock") {
     throw new Error("真实子代理模型调用必须提供费用账本归属");
   }
@@ -171,7 +169,7 @@ async function runSubagent(
       input.ledger.purpose !== input.role)) {
     throw new Error("子代理账本模型/用途与实际调用不匹配");
   }
-  const modelContext = { systemPrompt, messages: [{ role: "user", content: userContent, timestamp: Date.now() }] };
+  const modelContext = buildSubagentContext(input);
   const taggedContext = input.ledger ? tagBudgetCall(modelContext, {
     episodeId: input.ledger.episodeId,
     purpose: input.ledger.purpose,

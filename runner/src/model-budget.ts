@@ -1,8 +1,8 @@
 // 执行层·pi-ai 模型逐请求费用准入与账本核销；主 Agent 和子代理共用同一入口。
 import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
-import { createAssistantMessageEventStream, type AssistantMessage, type AssistantMessageEvent, type Models, type Model } from "@earendil-works/pi-ai";
-import { estimateContextTokens } from "@earendil-works/pi-ai/utils/estimate";
+import { createAssistantMessageEventStream, type AssistantMessage, type AssistantMessageEvent, type Context as ModelContext, type Models, type Model } from "@earendil-works/pi-ai";
+import { estimateContextTokens, estimateTextTokens } from "@earendil-works/pi-ai/utils/estimate";
 
 import { runCommand, type RunResult } from "./bash.ts";
 import { assertBusinessRunning, businessPausePath } from "./pause.ts";
@@ -130,7 +130,7 @@ function priceConfig(
 }
 
 /** 子代理预授权输入上界：配置下限与真实提示规模取较大者，不用模型窗口最坏情形。 */
-function subagentInputBound(model: Model<any>, promptTokens?: number): number {
+function subagentInputBound(model: Model<any>, promptTokens: number): number {
   const raw = process.env.PODCAST_SUBAGENT_INPUT_TOKENS ?? "40000";
   const bound = Number(raw);
   if (!Number.isSafeInteger(bound) || bound <= 0) {
@@ -141,25 +141,25 @@ function subagentInputBound(model: Model<any>, promptTokens?: number): number {
     throw new Error("PODCAST_MODEL_INPUT_SAFETY_TOKENS 非法");
   }
   // 真实提示超出配置下限时按真实规模预留，避免「预留恒小于实际」。
-  const needed = promptTokens === undefined ? 0 : Math.ceil(promptTokens) + safety;
+  const needed = Math.ceil(promptTokens) + safety;
   return Math.min(model.contextWindow, Math.max(bound, needed));
 }
 
-export function estimateModelMaxCost(
-  model: Model<any>,
-  now: Date = new Date(),
-  request?: { inputTokens?: number; outputTokens?: number },
-  mode: "request" | "subagent" = "request",
-): { amount: number; usageBasis: string } {
-  // 子代理模式必须恒取 max(配置下限, 实测估算+safety)：下限不可被 request 短路绕过。
-  const inputTokens = mode === "subagent"
-    ? subagentInputBound(model, request?.inputTokens)
-    : (request?.inputTokens ?? requestInputTokens(model, undefined));
-  const price = priceConfig(model, now, {
-    inputTokens,
-    outputTokens: request?.outputTokens ?? requestOutputLimit(model),
-  });
-  return { amount: price.estimate, usageBasis: price.basis };
+function requestPrice(
+  model: Model<any>, context: unknown, now: Date, outputTokens: number, preauthorized?: boolean,
+): ReturnType<typeof priceConfig> {
+  let inputTokens = requestInputTokens(model, context);
+  if (preauthorized) {
+    // pi-ai 的消息估算不含单独传入的 systemPrompt。
+    const systemPrompt = (context as ModelContext).systemPrompt ?? "";
+    inputTokens = subagentInputBound(model, inputTokens + estimateTextTokens(systemPrompt));
+  }
+  return priceConfig(model, now, { inputTokens, outputTokens });
+}
+
+export function estimateSubagentRequest(model: Model<any>, context: ModelContext, now = new Date()) {
+  const { estimate, basis } = requestPrice(model, context, now, requestOutputLimit(model), true);
+  return { amount: estimate, usageBasis: basis };
 }
 
 function singleAttemptArgs(args: unknown[], model: Model<any>): unknown[] {
@@ -362,12 +362,9 @@ export function budgetModels(
     const metadata = callMetadata(model, context, scope);
     const safeArgs = singleAttemptArgs(args, model);
     // 子代理（已预授权）必须与派发时使用同一估算口径，否则 claim 会判定预留不足。
-    const price = priceConfig(model, now(), {
-      inputTokens: metadata.preauthorized
-        ? subagentInputBound(model, requestInputTokens(model, context))
-        : requestInputTokens(model, context),
-      outputTokens: (safeArgs[2] as { maxTokens: number }).maxTokens,
-    });
+    const price = requestPrice(
+      model, context, now(), (safeArgs[2] as { maxTokens: number }).maxTokens, metadata.preauthorized,
+    );
     // 付费边界复查暂停：取限流许可与写账本之前失败关闭。
     assertBusinessRunning();
     const lease = await acquire(model.provider, commandRunner);
@@ -495,12 +492,9 @@ async function startStream(
     metadata = callMetadata(model, context, scope);
     const safeArgs = singleAttemptArgs(args, model);
     // 子代理（已预授权）必须与派发时使用同一估算口径，否则 claim 会判定预留不足。
-    price = priceConfig(model, now(), {
-      inputTokens: metadata.preauthorized
-        ? subagentInputBound(model, requestInputTokens(model, context))
-        : requestInputTokens(model, context),
-      outputTokens: (safeArgs[2] as { maxTokens: number }).maxTokens,
-    });
+    price = requestPrice(
+      model, context, now(), (safeArgs[2] as { maxTokens: number }).maxTokens, metadata.preauthorized,
+    );
     // 付费边界复查暂停：取限流许可与写账本之前失败关闭。
     assertBusinessRunning();
     lease = await acquire(model.provider, commandRunner);

@@ -406,7 +406,7 @@ def _review_call_ref(conn, episode_id: int) -> str:
         version += 1
 
 
-def cmd_apply(conn, episode_id: int, ws: Path) -> dict:
+def cmd_apply(conn, episode_id: int, ws: Path, *, repairs: Optional[list[dict]] = None) -> dict:
     ep = _get_episode(conn, episode_id)
     state = _load_state(ws)
     call_ref = state.get("call_refs", {}).get("translate")
@@ -419,28 +419,58 @@ def cmd_apply(conn, episode_id: int, ws: Path) -> dict:
     # 账本闸门
     _ledger_success_for(conn, call_ref, "translate", episode_id)
 
+    saved_repairs = state.get("translation_repairs")
+    if saved_repairs is not None or repairs is not None:
+        if ep["status"] not in {"transcribed", "translated"}:
+            raise OrchestrateError("当前节目状态不允许应用定点补译")
+        source_hash = sha256_file(en_fix)
+        translation_hash = sha256_file(en_zh_txt)
+        if saved_repairs is not None:
+            if (saved_repairs["source_sha256"] != source_hash
+                    or saved_repairs["translation_sha256"] != translation_hash):
+                raise OrchestrateError("原文或翻译原稿已变更，无法复用定点补译")
+            if repairs is not None and repairs != saved_repairs["entries"]:
+                raise OrchestrateError("已应用定点补译，不能更换已生效的条目")
+            repairs = saved_repairs["entries"]
+        elif ep["status"] != "transcribed" or state.get("phase") != "ready_for_translate":
+            raise OrchestrateError("只允许在译文尚未贴回时间轴时提交定点补译")
+        else:
+            saved_repairs = {"source_sha256": source_hash, "translation_sha256": translation_hash,
+                             "entries": repairs}
+
     # 贴回时间轴 + 校验
-    ap = _run_skill(SRT_TOOLS, ["apply", str(en_fix), str(en_zh_txt),
-                                "-o", str(ws / "en_zh.srt"), "-l", TARGET_LANG],
-                    _ctx(ws) / "logs/apply.txt")
+    apply_log = _ctx(ws) / "logs/apply.txt"
+    args = ["apply", str(en_fix), str(en_zh_txt), "-o", str(ws / "en_zh.srt"),
+            "-l", TARGET_LANG, "--diagnostics"]
+    if repairs is not None:
+        args += ["--repairs", json.dumps(repairs, ensure_ascii=False, separators=(",", ":"))]
+    ap = _run_skill(SRT_TOOLS, args, apply_log)
     if ap.returncode != 0:
-        raise OrchestrateError("apply 失败（缺行/重号/空译文等），见 logs/apply.txt")
+        details = ap.stdout.rstrip("\n").rsplit("\n", 1)[-1]
+        error = "apply 失败（缺行/重号/空译文等），见 _context/logs/apply.txt"
+        if details.startswith('{"repairEntries":'):
+            error += f"。仅补译以下编号，使用 apply 的 repairs 参数一次提交：{details}"
+        elif repairs is not None:
+            error += "。补译必须为每个问题编号提供一条非空单行译文，且只提交这些编号。"
+        raise OrchestrateError(error)
     ck = _run_skill(SRT_TOOLS, ["check", str(en_fix), str(ws / "en_zh.srt")],
                     _ctx(ws) / "logs/check.translate.txt")
     warnings = []
     if ck.returncode != 0:
-        raise OrchestrateError("check 检出结构性 DIFF，见 logs/check.translate.txt")
+        raise OrchestrateError("check 检出结构性 DIFF，见 _context/logs/check.translate.txt")
     if "NOTE" in ck.stdout:
         warnings.append("check 含 NOTE（可能漏译或专名合法相同），主代理须判断")
 
     _register(conn, episode_id, "translate_txt", "txt", en_zh_txt)
     _register(conn, episode_id, "translate", "srt", ws / "en_zh.srt")
 
-    episode.update_status(conn, episode_id, "translated")
     review_ref = _review_call_ref(conn, episode_id)
     state["phase"] = "translated"
     state["call_refs"] = {**state.get("call_refs", {}), "review": review_ref}
+    if saved_repairs is not None:
+        state["translation_repairs"] = saved_repairs
     _save_state(ws, state)
+    episode.update_status(conn, episode_id, "translated")
 
     return _result("apply", episode_id, ws, phase="translated",
                    next_action="dispatch_review",
@@ -575,6 +605,8 @@ def main(argv=None) -> int:
 
     p_apply = sub.add_parser("apply")
     common(p_apply)
+    p_apply.add_argument("--repairs", type=json.loads, default=None,
+                         help="仅替换校验指出的问题编号，JSON 数组 [{index,text},...]")
     p_finalize = sub.add_parser("finalize")
     common(p_finalize)
 
@@ -591,7 +623,7 @@ def main(argv=None) -> int:
             result = cmd_fix(conn, args.episode_id, ws, manual_done=args.manual_done,
                              maps=args.map, drop=args.drop, allow_unmatched=args.allow_unmatched)
         elif args.command == "apply":
-            result = cmd_apply(conn, args.episode_id, ws)
+            result = cmd_apply(conn, args.episode_id, ws, repairs=args.repairs)
         else:
             result = cmd_finalize(conn, args.episode_id, ws)
     except OrchestrateError as exc:

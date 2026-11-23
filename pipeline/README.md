@@ -21,9 +21,9 @@ orchestrate 采用「确定性步骤封装 + 主代理驱动」：只封装确�
 | `prepare` | 建工作区骨架、stats 体检、kb match、生成 glossary 骨架 | 通读 en.srt、填 brief/gaps/glossary、定 speakers 真名、决定是否调研 |
 | `fix` | merge（若需）、复制 en_fix、speakers --map/--drop、kb replace | 亲自定点修正 en_fix.srt（phase=transcript_manual_review 保护人工修改） |
 | `fix --manual-done` | split/normalize、remap-log、最终体检 | 经 dispatch 派发翻译（role=translate） |
-| `apply` | 账本 success 闸门、译文贴回时间轴、check、推进 translated | 经 dispatch 派发复核（role=review，同档强模型） |
+| `apply` | 账本 success 闸门、译文贴回时间轴、check、推进 translated | 校验失败且仅少量条目受影响时，按 `repairEntries` 定点补译后重跑 apply。校验通过后派发复核 |
 | `finalize` | 复核账本闸门、clean/check/resplit/provenance、推进 reviewing | 抽查候选、报告插值、等人工审核（不上传、不选交付版本） |
 
 产物路径约定：单期工作区 `var/episodes/{id}/`，`_context/` 存 brief/gaps/glossary/alias_log/review_notes 与 `orchestrate_state.json`（phase 与幂等控制），`_context/logs/` 存各命令完整输出。时间轴只由 `apply` 从 en_fix.srt 复制，不经模型。
 
-账本：orchestrate 不写翻译/复核/调研账本。Runner dispatch 在 `createTask` 前用目标模型最大上下文费率经 `state/ledger_cli.py authorize` 原子预算并写入带金额的 intent；子代理模型包装器在实际请求前一次性 claim，响应后回填 usage 与实际费用。主 Agent 每次 `streamSimple/completeSimple` 也经同一费用准入与账本路径。`unknown` 保留最大预留并禁止同一 call_ref 重发；apply/finalize 只读取账本 success 作闸门。
+账本：orchestrate 不写翻译/复核/调研账本。Runner dispatch 在 `createTask` 前按完整子代理提示和请求输出上限经 `state/ledger_cli.py authorize` 原子预算并写入带金额的 intent；子代理模型包装器在实际请求前一次性 claim，响应后回填 usage 与实际费用。主 Agent 每次 `streamSimple/completeSimple` 也经同一费用准入与账本路径。`unknown` 保留最大预留并禁止同一 call_ref 重发；apply/finalize 只读取账本 success 作闸门。

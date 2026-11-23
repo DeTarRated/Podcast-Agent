@@ -1,5 +1,6 @@
 // 执行层·模型预算包装器测试。
 // 模拟场景：逐请求准入与claim、异常不重发、缺失usage保留预留、SDK真实HTTP输出上限、API fail-closed与稳定callRef边界。
+// - 长字幕复核按完整提示预留并通过实际请求前的 claim。
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -8,7 +9,8 @@ import { join } from "node:path";
 import { createAssistantMessageEventStream, type AssistantMessage, type Model, type Models } from "@earendil-works/pi-ai";
 import { stream as openAiCompletionsStream } from "@earendil-works/pi-ai/api/openai-completions";
 
-import { budgetModels, tagBudgetCall, type BudgetDependencies } from "./model-budget.ts";
+import { buildSubagentContext } from "./experiment-subagent.ts";
+import { budgetModels, estimateSubagentRequest, tagBudgetCall, type BudgetDependencies } from "./model-budget.ts";
 
 const model = {
   id: "mock-main", provider: "deepseek", api: "openai-completions", name: "mock",
@@ -27,7 +29,7 @@ function message(stopReason: AssistantMessage["stopReason"] = "stop"): Assistant
   };
 }
 
-function fixture(options: { authorizeFails?: boolean; providerFails?: boolean; preauthorized?: boolean; usageMissing?: boolean } = {}) {
+function fixture(options: { authorizeFails?: boolean; providerFails?: boolean; preauthorized?: boolean; reservedAmount?: number; usageMissing?: boolean } = {}) {
   const calls: string[] = [];
   const makeMessage = () => {
     if (!options.usageMissing) return message();
@@ -56,7 +58,7 @@ function fixture(options: { authorizeFails?: boolean; providerFails?: boolean; p
         payload = { status };
       }
     } else if (cli === "get") {
-      payload = { status, amount_est: options.preauthorized ? 0.001 : null,
+      payload = { status, amount_est: options.preauthorized ? (options.reservedAmount ?? 0.001) : null,
         request_started: options.preauthorized ? 0 : 1 };
     } else if (cli === "claim") {
       assert.equal(status, "intent");
@@ -497,11 +499,8 @@ test("子代理预授权按配置输入上界预留，不按模型窗口最坏�
   setPriceEnv();
   process.env.PODCAST_SUBAGENT_INPUT_TOKENS = "40000";
   try {
-    const { estimateModelMaxCost } = await import("./model-budget.ts");
     const bigModel = { ...model, contextWindow: 1_000_000, maxTokens: 384_000 } as unknown as Model<any>;
-    const subagent = estimateModelMaxCost(bigModel, new Date("2026-11-15T00:00:00Z"), undefined, "subagent");
-    const windowWorst = estimateModelMaxCost(bigModel, new Date("2026-11-15T00:00:00Z"));
-    assert.ok(subagent.amount < windowWorst.amount, `${subagent.amount} !< ${windowWorst.amount}`);
+    const subagent = estimateSubagentRequest(bigModel, { messages: [] }, new Date("2026-11-15T00:00:00Z"));
     assert.match(subagent.usageBasis, /input_tokens=40000/);
   } finally {
     delete process.env.PODCAST_SUBAGENT_INPUT_TOKENS;
@@ -560,26 +559,40 @@ test("子代理真实提示超出预留时在claim前失败关闭，不发请求
   }
 });
 
-test("真实样本规模：派发预留不低于配置下限，故 claim 不会因预留不足被拒", async () => {
+test("长字幕复核的预授权含待复核字幕、原文和系统提示，complete 与 stream 均可 claim", async (t) => {
   setPriceEnv();
-  const bigModel = { ...model, contextWindow: 1_000_000, maxTokens: 384_000 } as unknown as Model<any>;
-  const { estimateModelMaxCost } = await import("./model-budget.ts");
+  const dir = mkdtempSync(join(tmpdir(), "review-budget-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const inputPath = join(dir, "en_zh.srt");
+  const referencePath = join(dir, "en_fix.srt");
+  const contextPath = join(dir, "brief.md");
+  writeFileSync(inputPath, "待复核字幕".repeat(10_000));
+  writeFileSync(referencePath, "source cue ".repeat(7_000));
+  writeFileSync(contextPath, "术语表".repeat(2_000));
+  const input = {
+    role: "review" as const, callRef: "review:17:v1", inputPath,
+    outputPath: join(dir, "en_zh_fix.srt"),
+    contextFiles: [contextPath], referenceFiles: [referencePath],
+  };
+  const bigModel = { ...model, contextWindow: 1_000_000, maxTokens: 65_536 } as Model<any>;
   const now = new Date("2026-11-15T00:00:00Z");
-  // 派发侧：约 84 KB 上下文文件 → bytes/3.5*1.3 ≈ 31.4K tokens（低于 40000 下限）。
-  const promptTokens = Math.ceil((84 * 1024 / 3.5) * 1.3);
-  const dispatched = estimateModelMaxCost(bigModel, now, { inputTokens: promptTokens }, "subagent");
-  const dispatchTokens = Number(/input_tokens=(\d+)/.exec(dispatched.usageBasis)?.[1]);
-  // 子代理模式必须被下限抬到 40000，而不是停在 31.4K。
-  assert.equal(dispatchTokens, 40000);
-  // claim 侧：tokenizer 估算同样低于下限 → 也是 40000，两者相等，预留足够。
-  const claimEstimate = Math.round(promptTokens * 0.9);
-  const claim = estimateModelMaxCost(bigModel, now, { inputTokens: claimEstimate }, "subagent");
-  const claimTokens = Number(/input_tokens=(\d+)/.exec(claim.usageBasis)?.[1]);
-  assert.equal(claimTokens, 40000);
-  assert.ok(dispatched.amount >= claim.amount);
-  // 真实提示超过下限时，两侧都按实测规模抬升。
-  const hugeTokens = 120_000;
-  const bigDispatch = estimateModelMaxCost(bigModel, now, { inputTokens: hugeTokens }, "subagent");
-  assert.equal(Number(/input_tokens=(\d+)/.exec(bigDispatch.usageBasis)?.[1]), hugeTokens + 4096);
-});
+  const context = buildSubagentContext(input);
+  assert.match(context.systemPrompt ?? "", /术语表/);
+  const reservation = estimateSubagentRequest(bigModel, context, now);
+  const countFrom = (basis: string) => Number(/input_tokens=(\d+)/.exec(basis)?.[1]);
+  assert.ok(countFrom(reservation.usageBasis) > 40_000);
+  assert.ok(reservation.amount > estimateSubagentRequest(bigModel, { messages: context.messages }, now).amount);
 
+  for (const operation of ["complete", "stream"] as const) {
+    const f = fixture({ preauthorized: true, reservedAmount: reservation.amount });
+    const guarded = budgetModels(f.models, { episodeId: 17 }, f.deps);
+    const freshContext = tagBudgetCall(buildSubagentContext(input), {
+      episodeId: 17, purpose: "review", provider: "deepseek", model: "mock-main", callRef: input.callRef,
+    });
+    if (operation === "complete") await guarded.completeSimple(bigModel, freshContext, {});
+    else await guarded.streamSimple(bigModel, freshContext, {}).result();
+    assert.ok(f.calls.indexOf("ledger:claim") < f.calls.indexOf(`provider:${operation}`));
+    assert.equal(f.calls.filter((call) => call === `provider:${operation}`).length, 1);
+    assert.equal(f.status(), "success");
+  }
+});

@@ -18,6 +18,7 @@
   python srt_tools.py --self-test
 """
 import argparse
+import json
 import re
 import shutil
 import sys
@@ -563,7 +564,8 @@ def speakers(path, output=None, mapping=None, drop=False):
 
 
 # 译文行:`编号<TAB>译文`。分隔符容忍 tab / 竖线 / 冒号 / 空格,译文里的数字不受影响
-TRANS_LINE_RE = re.compile(r"^\s*(\d+)\s*[\t|:：]?[ \t]*(.*?)\s*$")
+TRANS_LINE_RE = re.compile(r"^[ \t]*(\d+)(?:[ \t]*[|:：][ \t]*|[ \t]+)(.*?)\s*$")
+MAX_TRANSLATION_REPAIRS = 40
 
 
 def parse_translation(text, expected_n):
@@ -572,51 +574,75 @@ def parse_translation(text, expected_n):
     翻译子代理只写译文、不写时间轴——时间轴由 apply 从原文搬过来,LLM 无从写错。
     代价是漏行/多行会错位,所以这里把编号完整性当硬约束校验,出问题直接指名条目号。
     """
-    rows, malformed = {}, []
+    rows, malformed, duplicates = {}, [], {}
     for ln, line in enumerate(text.replace("\r\n", "\n").split("\n"), 1):
         if not line.strip():
             continue
         m = TRANS_LINE_RE.match(line)
-        if not m or not m.group(2):
+        if not m:
             malformed.append((ln, line.strip()[:40]))
             continue
         n = int(m.group(1))
         if n in rows:
-            malformed.append((ln, f"duplicate index #{n}"))
+            duplicates.setdefault(n, []).append(ln)
             continue
         rows[n] = m.group(2)
     expected = set(range(1, expected_n + 1))
-    return rows, malformed, sorted(expected - set(rows)), sorted(set(rows) - expected)
+    return rows, malformed, duplicates, sorted(expected - set(rows)), sorted(set(rows) - expected)
 
 
-def apply_translation(base_path, trans_path, out_path, lang=None):
-    """把译文文本贴回 base 的时间轴。返回退出码:0=成功,1=译文有缺漏。"""
+def apply_translation(base_path, trans_path, out_path, lang=None, *, diagnostics=False, repairs=None):
+    """把译文贴回 base 时间轴。定点修复保留原始译文文件，且必须覆盖全部问题条目。"""
     base = process(Path(base_path).read_text(encoding="utf-8-sig"), "normalize")
     style = _style_for(lang)
-    rows, malformed, missing, extra = parse_translation(
+    rows, malformed, duplicates, missing, extra = parse_translation(
         Path(trans_path).read_text(encoding="utf-8-sig"), len(base))
-    ok = True
-    print(f"base={len(base)} entries, translation={len(rows)} lines")  # ponytail: ASCII 输出
-    if malformed:
-        detail = "; ".join(f"line {ln}: {s}" for ln, s in malformed[:10])
-        print(f"  ERROR {len(malformed)} malformed line(s), expected `<index><TAB><text>`: {detail}")
-        ok = False
-    if missing:
-        print(f"  ERROR {len(missing)} entries have no translation: {_preview(missing)}")
-        ok = False
-    if extra:
-        print(f"  ERROR {len(extra)} indexes out of range 1..{len(base)}: {_preview(extra)}")
-        ok = False
-    if not ok:
+    cleaned = {index: clean_text(text, style) for index, text in rows.items()}
+    blanked = sorted(index for index, text in cleaned.items() if not _split_speaker(text)[1].strip())
+    invalid = sorted(set(missing) | set(duplicates) | set(blanked))
+    repairable = not malformed and not extra and 0 < len(invalid) <= MAX_TRANSLATION_REPAIRS
+    print(f"base={len(base)} entries, translation={len(rows)} lines")
+
+    if repairs is not None:
+        invalid_patch = "  ERROR repairs must provide one nonempty translation for each invalid index only"
+        if not repairable or not isinstance(repairs, list) or len(repairs) != len(invalid):
+            print(invalid_patch)
+            return 1
+        replacements = {}
+        for repair in repairs:
+            if not isinstance(repair, dict):
+                break
+            index, text = repair.get("index"), repair.get("text")
+            if (type(index) is not int or index in replacements or not isinstance(text, str)
+                    or not text.strip() or text.splitlines() != [text]):
+                break
+            normalized = clean_text(text, style)
+            if not _split_speaker(normalized)[1].strip():
+                break
+            replacements[index] = normalized
+        if sorted(replacements) != invalid:
+            print(invalid_patch)
+            return 1
+        cleaned.update(replacements)
+    elif invalid or malformed or extra:
+        malformed = sorted(malformed + [(ln, f"duplicate index #{index}")
+                                        for index, lines in duplicates.items() for ln in lines])
+        if malformed:
+            detail = "; ".join(f"line {ln}: {s}" for ln, s in malformed[:10])
+            print(f"  ERROR {len(malformed)} malformed line(s), expected `<index><TAB><text>`: {detail}")
+        if missing:
+            print(f"  ERROR {len(missing)} entries have no translation: {_preview(missing)}")
+        if extra:
+            print(f"  ERROR {len(extra)} indexes out of range 1..{len(base)}: {_preview(extra)}")
+        if blanked:
+            print(f"  ERROR translation is punctuation-only at {len(blanked)} entries: {_preview(blanked)}")
         print("  -> fix the translation file and run `apply` again; nothing was written")
+        if diagnostics and repairable:
+            print(json.dumps({"repairEntries": [{"index": index, "source": base[index - 1]["text"]}
+                                                for index in invalid]}, ensure_ascii=False))
         return 1
-    entries = [{"start": e["start"], "end": e["end"], "text": clean_text(rows[i + 1], style)}
-               for i, e in enumerate(base)]
-    blanked = [i + 1 for i, e in enumerate(entries) if not e["text"]]
-    if blanked:
-        print(f"  ERROR translation is punctuation-only at {len(blanked)} entries: {_preview(blanked)}")
-        print("  -> nothing was written")
-        return 1
+
+    entries = [{**entry, "text": cleaned[index]} for index, entry in enumerate(base, 1)]
     Path(out_path).write_text(serialize(entries), encoding="utf-8", newline="\n")
     print(f"OK: {len(entries)} entries -> {out_path}")
     print("  timeline copied from base (the translator never writes timestamps)")
@@ -1267,6 +1293,8 @@ def main():
                     help="speakers: 去掉全部说话人前缀(整份只有一个说话人时用)")
     ap.add_argument("--fix-timeline", action="store_true",
                     help="check: 条目数一致时,用 base 的时间轴覆盖 target 并写回(时间轴错位一定是抄错)")
+    ap.add_argument("--diagnostics", action="store_true", help="apply: 返回可定点补译的原文条目")
+    ap.add_argument("--repairs", type=json.loads, help="apply: 定点补译的 JSON 数组")
     ap.add_argument("--self-test", action="store_true")
     args = ap.parse_args()
     if args.self_test:
@@ -1290,7 +1318,8 @@ def main():
             ap.error("apply needs two files: apply <base.srt> <translation.txt>")
         if not args.output:
             ap.error("apply needs -o <out.srt> (it never overwrites the base)")
-        return sys.exit(apply_translation(args.input, args.input2, args.output, args.lang))
+        return sys.exit(apply_translation(args.input, args.input2, args.output, args.lang,
+                                          diagnostics=args.diagnostics, repairs=args.repairs))
     if args.mode == "speakers":
         if args.map and args.drop:
             ap.error("--map and --drop are mutually exclusive")

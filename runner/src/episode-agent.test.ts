@@ -3,7 +3,7 @@
 // 模拟场景：
 // - 工具名兼容 DeepSeek，download/wordrender/orchestrate 为 safe，transcribe/dispatch 为 unsafe
 // - 工作区读取、上下文原子写、en_fix 唯一定点编辑与重试幂等
-// - 命令行参数映射和 Episode 固定归属
+// - 命令行参数映射和 Episode 固定归属（含 apply 定点补译）
 // - dispatch 工作区／只读白名单、模型路由、账本元数据与越界拒绝
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -77,6 +77,9 @@ test("Episode 下载与 orchestrate 命令参数固定归属", async () => {
   assert.ok(calls[1].includes("--map"));
   assert.ok(calls[1].includes("S01=Anonymous"));
   assert.ok(calls[1].includes("--manual-done"));
+  const repairs = [{ index: 9, text: "补译内容" }];
+  await tool(tools, "pipeline_orchestrate").execute({ command: "apply", repairs });
+  assert.deepEqual(calls[2].slice(-2), ["--repairs", JSON.stringify(repairs)]);
 });
 
 test("dispatch 设置账本与路由并拒绝工作区外输出", async () => {

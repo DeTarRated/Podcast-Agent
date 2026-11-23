@@ -5,6 +5,7 @@
 - fix：说话人映射 + 别名替换 → 人工修正点保护（phase=transcript_manual_review 重跑只返回待办、不动 en_fix）
 - fix --manual-done：split/normalize + remap-log，输出翻译 dispatch 参数
 - apply：账本 success 闸门（缺失/intent/failed/unknown 拒绝），译文贴回时间轴，推进 translated
+- apply 定点补译：定位重号、漏行、空译文，仅替换坏条目，保留原稿并可幂等恢复
 - finalize：复核账本闸门 + clean/check/resplit/provenance，推进 reviewing 并创建当前审核修订
 - 端到端：prepare → 主代理上下文 → fix → 人工修正 → fix --manual-done → seed 翻译账本 → apply → seed 复核账本 → finalize → reviewing
 """
@@ -206,6 +207,44 @@ def test_apply_success_advances_to_translated(conn, ws, monkeypatch):
     assert episode.get(conn, ep_id)["status"] == "translated"
     assert (ws / "en_zh.srt").exists()
     assert result["dispatch"]["role"] == "review"
+
+
+def test_apply_repairs_only_invalid_translation_entries(conn, ws, monkeypatch):
+    ep_id = _ready_for_translate(conn, ws, monkeypatch)
+    en_fix = ws / "en_fix.srt"
+    en_fix.write_text(SAMPLE_SRT + "\n3\n00:00:06,000 --> 00:00:08,000\nTake care.\n"
+                      "\n4\n00:00:09,000 --> 00:00:10,000\nSee you soon.\n", encoding="utf-8")
+    raw = "1\t重号的译文\n1\t另一条重号译文\n3\t保留这条\n4\t\n"
+    (ws / "en_zh.txt").write_text(raw, encoding="utf-8")
+    seed_ledger_success(conn, ep_id, "translate", "translate")
+
+    with pytest.raises(orchestrate.OrchestrateError, match=r"_context/logs/apply.txt.*repairEntries") as error:
+        orchestrate.cmd_apply(conn, ep_id, ws)
+    details = json.loads(str(error.value).split("：", 1)[1])
+    assert [row["index"] for row in details["repairEntries"]] == [1, 2, 4]
+    assert details["repairEntries"][-1]["source"] == "See you soon."
+    assert episode.get(conn, ep_id)["status"] == "transcribed"
+    assert not (ws / "en_zh.srt").exists()
+
+    repair = [{"index": 1, "text": "你好"}, {"index": 2, "text": "很高兴见到你"},
+              {"index": 4, "text": "回头见"}]
+    for invalid in (repair[:-1], [*repair, {"index": 3, "text": "不能改这一条"}],
+                    [*repair[:-1], {"index": 4, "text": "。"}]):
+        with pytest.raises(orchestrate.OrchestrateError, match="补译必须"):
+            orchestrate.cmd_apply(conn, ep_id, ws, repairs=invalid)
+        assert not (ws / "en_zh.srt").exists()
+        assert episode.get(conn, ep_id)["status"] == "transcribed"
+
+    result = orchestrate.cmd_apply(conn, ep_id, ws, repairs=repair)
+    assert result["dispatch"]["role"] == "review"
+    assert episode.get(conn, ep_id)["status"] == "translated"
+    patched = (ws / "en_zh.srt").read_text(encoding="utf-8")
+    assert "00:00:06,000 --> 00:00:08,000\n保留这条" in patched
+    assert "00:00:09,000 --> 00:00:10,000\n回头见" in patched
+    assert (ws / "en_zh.txt").read_text(encoding="utf-8") == raw
+    assert orchestrate.cmd_apply(conn, ep_id, ws)["dispatch"] == result["dispatch"]
+    assert (ws / "en_zh.srt").read_text(encoding="utf-8") == patched
+    assert conn.execute("SELECT COUNT(*) FROM ledger WHERE episode_id=?", (ep_id,)).fetchone()[0] == 1
 
 
 # ---- finalize ----

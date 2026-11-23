@@ -4,12 +4,9 @@ import { createRegistry, Harness, LiveDoc, defineExtension, type Conversation, t
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import type { Models } from "@earendil-works/pi-ai";
 
-import { statSync } from "node:fs";
-
 import { installTools } from "./durable-adapter.ts";
-import { budgetModels, estimateModelMaxCost, type ModelBudgetScope } from "./model-budget.ts";
-import type { SubagentInput } from "./experiment-subagent.ts";
-import { defineSubagentTask } from "./experiment-subagent.ts";
+import { budgetModels, estimateSubagentRequest, type ModelBudgetScope } from "./model-budget.ts";
+import { buildSubagentContext, defineSubagentTask, type SubagentInput } from "./experiment-subagent.ts";
 import type { ToolSpec } from "./tool-spec.ts";
 
 export interface RunnerOpenOptions {
@@ -83,24 +80,7 @@ export class Runner {
         }
         const model = runtimeModels.getModel(input.model.provider, input.model.modelId);
         if (!model) throw new Error(`子代理模型未在Runner目录中配置: ${input.model.provider}/${input.model.modelId}`);
-        // 子代理提示由固定上下文文件组成：按真实文件规模估算输入 token，
-        // 与配置下限取较大者，避免「预留恒小于实际」。
-        const files = [...(input.contextFiles ?? []), ...(input.referenceFiles ?? [])];
-        let bytes = 0;
-        for (const file of files) {
-          try {
-            bytes += statSync(file).size;
-          } catch {
-            throw new Error(`子代理上下文文件不可读，无法估算费用: ${file}`);
-          }
-        }
-        // 字节→token 估算留 30% 余量：tokenizer 对中文/代码的估算可能高于 chars/3.5。
-        const promptTokens = bytes > 0 ? Math.ceil((bytes / 3.5) * 1.3) : undefined;
-        return estimateModelMaxCost(
-          model, new Date(),
-          promptTokens === undefined ? undefined : { inputTokens: promptTokens },
-          "subagent",
-        );
+        return estimateSubagentRequest(model, buildSubagentContext(input));
       } : undefined;
       installTools(registry, options.tools, estimateSubagent);
     }
