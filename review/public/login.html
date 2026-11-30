@@ -3,15 +3,35 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>登录 · 播客工作台</title>
+  <title>登录 · 播客译听</title>
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem("podcast_theme");
+        var prefersDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+        if (saved === "dark" || (!saved && prefersDark)) {
+          document.documentElement.dataset.theme = "dark";
+        }
+      } catch (_) {}
+    })();
+  </script>
   <link rel="stylesheet" href="/styles.css">
   <script>
+    function togglePassword() {
+      const input = document.getElementById("password");
+      const button = document.getElementById("toggle-pwd");
+      const showing = input.type === "text";
+      input.type = showing ? "password" : "text";
+      button.textContent = showing ? "显示" : "隐藏";
+    }
+
     async function login(event) {
       event.preventDefault();
       const form = event.currentTarget;
-      const button = form.querySelector("button");
+      const button = form.querySelector("button[type='submit']");
       const error = document.getElementById("login-error");
       button.disabled = true;
+      button.textContent = "正在登录…";
       error.hidden = true;
       try {
         const response = await fetch("/login", {
@@ -23,31 +43,54 @@
             password: document.getElementById("password").value,
           }),
         });
-        const payload = await response.json();
-        if (!response.ok) throw new Error(payload.error?.message || "登录失败");
+        const payload = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(payload.error?.message || "登录失败，请检查邮箱和密码");
         window.location.replace("/");
       } catch (err) {
         error.textContent = err.message || "登录失败";
         error.hidden = false;
       } finally {
         button.disabled = false;
+        button.textContent = "登录工作台";
       }
     }
   </script>
 </head>
-<body>
+<body style="padding-bottom: 0;">
   <main class="login-page">
-    <section class="panel login-panel">
-      <h1>播客工作台</h1>
-      <p class="muted">使用账号登录后查看你有权访问的节目。</p>
+    <section class="login-panel">
+      <div class="login-brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+            <path d="M4 11v2"></path>
+            <path d="M8 7v10"></path>
+            <path d="M12 4v16"></path>
+            <path d="M16 8v8"></path>
+            <path d="M20 10v4"></path>
+          </svg>
+        </span>
+        <span class="brand-copy">
+          <strong>播客译听</strong>
+          <small>私人音频与看点志</small>
+        </span>
+      </div>
+      <h1>欢迎回来</h1>
+      <p class="muted" style="margin: 0;">登录后进入私人播客库、看点导览与审核工作台。</p>
       <form onsubmit="login(event)">
-        <label for="email">邮箱</label>
-        <input id="email" name="email" type="email" autocomplete="username" required>
-        <label for="password">密码</label>
-        <input id="password" name="password" type="password" autocomplete="current-password" required>
-        <button class="primary" type="submit">登录</button>
+        <div class="field-group">
+          <label for="email">邮箱</label>
+          <input id="email" name="email" type="email" autocomplete="username" placeholder="name@example.com" required>
+        </div>
+        <div class="field-group">
+          <label for="password">密码</label>
+          <div class="password-wrap">
+            <input id="password" name="password" type="password" autocomplete="current-password" placeholder="请输入密码" required>
+            <button id="toggle-pwd" class="password-toggle" type="button" onclick="togglePassword()">显示</button>
+          </div>
+        </div>
+        <button class="primary" type="submit" style="margin-top: 4px; width: 100%;">登录工作台</button>
       </form>
-      <p id="login-error" class="notice" hidden></p>
+      <p id="login-error" class="notice" style="margin-top: 16px; margin-bottom: 0;" hidden></p>
     </section>
   </main>
 </body>

@@ -92,20 +92,74 @@ def render_highlights_html(episode: Mapping, highlights: dict) -> str:
         episode = dict(episode)
     title = html.escape(str(episode.get("title") or episode.get("guid") or "播客节目"))
     feed = html.escape(str(episode.get("feed") or ""))
+    published_raw = episode.get("published_at")
+    published = html.escape(str(published_raw)[:10]) if published_raw else ""
     summary = html.escape(highlights["summary"])
     items = []
     for item in highlights["items"]:
         timestamp = item["timestampMs"]
         seconds = timestamp // 1000
         items.append(
-            f'<li><a href="?t={seconds}">{_time_link(timestamp)}</a>'
-            f'<span>{html.escape(item["text"])}</span></li>'
+            '<li class="item">'
+            f'<a class="time-pill" href="?t={seconds}">{_time_link(timestamp)}</a>'
+            f'<p class="item-text">{html.escape(item["text"])}</p>'
+            "</li>"
         )
+    meta_parts = []
+    if feed:
+        meta_parts.append(f'<span class="pill feed">{feed}</span>')
+    if published:
+        meta_parts.append(f'<span class="pill neutral">{published}</span>')
+    meta_parts.append(f'<span class="pill gold">{len(items)} 条看点</span>')
+    meta_html = "".join(meta_parts)
+    list_html = "".join(items) if items else '<li class="empty">本期暂无结构化看点条目。</li>'
     return (
-        "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">"
-        f"<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{title}</title>"
-        "<style>body{max-width:760px;margin:40px auto;padding:0 20px;font-family:sans-serif;line-height:1.7}"
-        "li{margin:16px 0}a{display:inline-block;min-width:88px;color:#216348}</style></head><body>"
-        f"<h1>{title}</h1><p>{feed}</p><h2>本期摘要</h2><p>{summary}</p>"
-        f"<h2>看点</h2><ul>{''.join(items)}</ul></body></html>"
+        '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width,initial-scale=1">'
+        f"<title>{title} · 本期看点</title>"
+        "<style>"
+        ":root{color-scheme:light;--bg:#f6f3ec;--surface:#fffdf8;--subtle:#ede8dc;"
+        "--border:#e4dccd;--text:#1c2420;--muted:#68726c;--accent:#1a543f;"
+        "--accent-soft:#e6f2ec;--gold:#b47d28;--gold-soft:#fbf2e1;--gold-border:#ebd4ab;--gold-text:#7c5312}"
+        "@media(prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#111614;--surface:#1a221f;"
+        "--subtle:#222c28;--border:#2a3530;--text:#f2eee6;--muted:#97a39c;--accent:#52b788;"
+        "--accent-soft:rgba(82,183,136,.15);--gold:#dfa84f;--gold-soft:rgba(223,168,79,.14);"
+        "--gold-border:rgba(223,168,79,.32);--gold-text:#ecc37c}}"
+        "*{box-sizing:border-box}"
+        "body{margin:0;background:radial-gradient(900px 360px at 10% -8%,var(--accent-soft),transparent 60%),"
+        "radial-gradient(760px 320px at 90% -10%,var(--gold-soft),transparent 60%),var(--bg);"
+        'color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Segoe UI",sans-serif;line-height:1.7}'
+        ".wrap{max-width:820px;margin:40px auto 72px;padding:0 20px}"
+        ".card{background:var(--surface);border:1px solid var(--border);border-radius:20px;padding:30px 32px;"
+        "box-shadow:0 10px 28px rgba(18,28,22,.06)}"
+        ".kicker{font-size:12px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:var(--gold-text)}"
+        "h1{margin:10px 0 14px;font-family:\"Songti SC\",\"Noto Serif SC\",Georgia,serif;font-size:clamp(24px,3.6vw,34px);line-height:1.28}"
+        ".meta{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:22px}"
+        ".pill{display:inline-flex;align-items:center;padding:3px 11px;border-radius:999px;font-size:12.5px;font-weight:600}"
+        ".pill.feed{background:var(--accent-soft);color:var(--accent)}"
+        ".pill.neutral{background:var(--subtle);color:var(--muted)}"
+        ".pill.gold{background:var(--gold-soft);color:var(--gold-text);border:1px solid var(--gold-border)}"
+        "h2{margin:26px 0 12px;font-family:\"Songti SC\",\"Noto Serif SC\",Georgia,serif;font-size:19px}"
+        ".summary{margin:0;padding:16px 18px;border-left:3px solid var(--gold);border-radius:0 10px 10px 0;"
+        "background:var(--gold-soft);font-size:15.5px;line-height:1.78}"
+        ".timeline{list-style:none;margin:16px 0 0;padding:0;position:relative}"
+        ".timeline::before{content:\"\";position:absolute;left:11px;top:14px;bottom:14px;width:2px;background:var(--border)}"
+        ".item{position:relative;padding:12px 16px 12px 34px;margin-bottom:10px;border-radius:12px;"
+        "background:var(--bg);border:1px solid var(--border)}"
+        ".item::before{content:\"\";position:absolute;left:6px;top:19px;width:12px;height:12px;border-radius:50%;"
+        "background:var(--surface);border:2px solid var(--gold)}"
+        ".time-pill{display:inline-block;padding:2px 10px;border-radius:999px;background:var(--accent-soft);"
+        "color:var(--accent);text-decoration:none;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;"
+        "font-size:12.5px;font-weight:700;font-variant-numeric:tabular-nums}"
+        ".time-pill:hover{background:var(--accent);color:#fff}"
+        ".item-text{margin:8px 0 0;font-size:15px;line-height:1.68}"
+        ".empty{color:var(--muted);padding:12px 0}"
+        ".foot{margin-top:22px;text-align:center;font-size:12px;color:var(--muted)}"
+        "@media(max-width:600px){.wrap{margin:20px auto 48px;padding:0 14px}.card{padding:22px 18px}}"
+        "</style></head><body><main class=\"wrap\"><article class=\"card\">"
+        '<div class="kicker">播客看点志 · Episode Highlights</div>'
+        f"<h1>{title}</h1><div class=\"meta\">{meta_html}</div>"
+        f'<h2>本期摘要</h2><blockquote class="summary">{summary}</blockquote>'
+        f'<h2>看点时间轴</h2><ul class="timeline">{list_html}</ul>'
+        '</article><p class="foot">私人播客库 · 静态看点归档页</p></main></body></html>'
     )

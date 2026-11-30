@@ -3,31 +3,163 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>播客审核箱</title>
+  <title>私人播客库 · 播客审核箱</title>
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem("podcast_theme");
+        var prefersDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+        if (saved === "dark" || (!saved && prefersDark)) {
+          document.documentElement.dataset.theme = "dark";
+        }
+      } catch (_) {}
+    })();
+  </script>
   <link rel="stylesheet" href="/styles.css">
   <script src="/player.js" defer></script>
   <script src="/app.js" defer></script>
 </head>
 <body>
   <header class="topbar">
-    <nav class="nav" aria-label="主导航">
-      <a class="brand" href="#/review">审核箱</a>
-      <a class="nav-link" href="#/library">节目库</a>
-      <a class="nav-link" href="#/usage">用量与费用</a>
-    </nav>
-    <span class="privacy">私人工作区</span>
-  </header>
-  <main>
-    <div id="notice" class="notice" hidden></div>
-    <div id="app" aria-live="polite"><p class="muted">正在加载…</p></div>
-  </main>
-  <footer id="playback-dock" class="playback-dock" hidden>
-    <div class="playback-copy">
-      <span class="playback-label">正在播放</span>
-      <strong id="playback-title">未选择节目</strong>
+    <div class="topbar-inner">
+      <a class="brand" href="#/library" aria-label="回到节目库首页">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+            <path d="M4 11v2"></path>
+            <path d="M8 7v10"></path>
+            <path d="M12 4v16"></path>
+            <path d="M16 8v8"></path>
+            <path d="M20 10v4"></path>
+          </svg>
+        </span>
+        <span class="brand-copy">
+          <strong>播客译听</strong>
+          <small>私人音频与看点志</small>
+        </span>
+      </a>
+
+      <nav class="nav" aria-label="主导航">
+        <a class="nav-link" data-nav="library" href="#/library">节目库</a>
+        <a class="nav-link" data-nav="review" href="#/review">
+          <span>审核箱</span>
+          <span id="review-count-badge" class="nav-badge" hidden>0</span>
+        </a>
+        <a class="nav-link" data-nav="usage" href="#/usage">用量与费用</a>
+      </nav>
+
+      <div class="topbar-tools">
+        <button id="shortcuts-toggle" class="icon-button" type="button" title="快捷键说明" aria-label="快捷键说明">
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="2" y="5" width="20" height="14" rx="3"></rect>
+            <path d="M6 9h.01M10 9h.01M14 9h.01M18 9h.01M8 13h8"></path>
+          </svg>
+        </button>
+        <button id="theme-toggle" class="icon-button" type="button" title="切换浅色 / 暗色主题" aria-label="切换浅色或暗色主题">
+          <svg class="icon-sun" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="4"></circle>
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"></path>
+          </svg>
+          <svg class="icon-moon" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
+          </svg>
+        </button>
+        <span class="privacy">私人工作区</span>
+      </div>
     </div>
-    <audio id="playback-audio" controls preload="metadata"></audio>
-    <button id="playback-close" class="playback-close" type="button" aria-label="关闭播放栏">×</button>
+  </header>
+
+  <main class="page-shell">
+    <div id="notice" class="notice" role="status" aria-live="polite" hidden></div>
+    <div id="app" aria-live="polite">
+      <div class="loading-state">
+        <span class="spinner" aria-hidden="true"></span>
+        <p class="muted">正在加载工作台…</p>
+      </div>
+    </div>
+  </main>
+
+  <div id="shortcuts-modal" class="modal-backdrop" hidden>
+    <section class="modal-card" role="dialog" aria-modal="true" aria-labelledby="shortcuts-title">
+      <div class="modal-header">
+        <h2 id="shortcuts-title">键盘快捷键</h2>
+        <button id="shortcuts-close" class="icon-button" type="button" aria-label="关闭快捷键说明">×</button>
+      </div>
+      <dl class="shortcut-list">
+        <div><dt><kbd>Space</kbd></dt><dd>播放 / 暂停当前音频</dd></div>
+        <div><dt><kbd>←</kbd> / <kbd>J</kbd></dt><dd>快退 15 秒</dd></div>
+        <div><dt><kbd>→</kbd> / <kbd>L</kbd></dt><dd>快进 30 秒</dd></div>
+        <div><dt><kbd>[</kbd> / <kbd>]</kbd></dt><dd>降低 / 提高播放倍速</dd></div>
+        <div><dt><kbd>/</kbd></dt><dd>聚焦搜索框（节目库或字幕检索）</dd></div>
+        <div><dt><kbd>⌘/Ctrl</kbd> + <kbd>Enter</kbd></dt><dd>审核编辑字幕时快速保存</dd></div>
+        <div><dt><kbd>Esc</kbd></dt><dd>关闭弹窗或取消当前字幕编辑</dd></div>
+      </dl>
+    </section>
+  </div>
+
+  <footer id="playback-dock" class="playback-dock" hidden>
+    <audio id="playback-audio" preload="metadata"></audio>
+    <div class="dock-inner">
+      <div class="dock-meta">
+        <button id="playback-jump" class="dock-title-button" type="button" title="回到正在播放的节目页">
+          <span id="playback-feed" class="dock-feed">正在播放</span>
+          <strong id="playback-title">未选择节目</strong>
+        </button>
+      </div>
+
+      <div class="dock-center">
+        <div class="dock-controls">
+          <button id="playback-rew" class="dock-btn" type="button" title="快退 15 秒 (←)" aria-label="快退 15 秒">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M3 12a9 9 0 1 0 3-6.7L3 8"></path>
+              <path d="M3 3v5h5"></path>
+            </svg>
+            <span class="dock-btn-sub">15</span>
+          </button>
+          <button id="playback-play" class="dock-play-btn" type="button" title="播放 / 暂停 (Space)" aria-label="播放">
+            <svg class="icon-play" viewBox="0 0 24 24" width="18" height="18" fill="currentColor">
+              <polygon points="7 4 20 12 7 20 7 4"></polygon>
+            </svg>
+            <svg class="icon-pause" viewBox="0 0 24 24" width="18" height="18" fill="currentColor">
+              <rect x="6" y="4" width="4" height="16" rx="1"></rect>
+              <rect x="14" y="4" width="4" height="16" rx="1"></rect>
+            </svg>
+          </button>
+          <button id="playback-fwd" class="dock-btn" type="button" title="快进 30 秒 (→)" aria-label="快进 30 秒">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M21 12a9 9 0 1 1-3-6.7L21 8"></path>
+              <path d="M21 3v5h-5"></path>
+            </svg>
+            <span class="dock-btn-sub">30</span>
+          </button>
+        </div>
+
+        <div class="dock-timeline">
+          <span id="playback-current" class="dock-time">00:00</span>
+          <div class="dock-scrubber-wrap">
+            <div id="playback-markers" class="dock-markers" aria-hidden="true"></div>
+            <input id="playback-seek" class="dock-scrubber" type="range" min="0" max="1000" value="0" step="1" aria-label="播放进度">
+          </div>
+          <span id="playback-duration" class="dock-time">00:00</span>
+        </div>
+      </div>
+
+      <div class="dock-aux">
+        <button id="playback-rate" class="dock-pill-btn" type="button" title="切换播放倍速 ([ / ])">1.0×</button>
+        <button id="playback-mute" class="dock-btn dock-mute-btn" type="button" title="静音 / 取消静音" aria-label="静音">
+          <svg class="icon-vol" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon>
+            <path d="M15.54 8.46a5 5 0 0 1 0 7.07"></path>
+            <path d="M19.07 4.93a10 10 0 0 1 0 14.14"></path>
+          </svg>
+          <svg class="icon-muted" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon>
+            <line x1="23" y1="9" x2="17" y2="15"></line>
+            <line x1="17" y1="9" x2="23" y2="15"></line>
+          </svg>
+        </button>
+        <button id="playback-close" class="playback-close" type="button" aria-label="关闭播放栏" title="关闭播放栏">×</button>
+      </div>
+    </div>
   </footer>
 </body>
 </html>
