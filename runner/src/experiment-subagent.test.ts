@@ -216,6 +216,31 @@ test("复核角色提示剥离时间轴并绑定 base_sha256 与按序条目 ID"
   rmSync(dir, { recursive: true, force: true });
 });
 
+test("看点角色提示提供条目ID与参考时间，要求输出 entryId 而非心算毫秒", () => {
+  const dir = mkdtempSync(join(tmpdir(), "sub-hl-ctx-"));
+  const inputPath = join(dir, "approved.srt");
+  writeFileSync(
+    inputPath,
+    "1\n00:00:08,060 --> 00:00:11,120\n[主持] 开场欢迎\n\n" +
+      "2\n01:10:59,894 --> 01:11:00,694\n[嘉宾] 赛后总结\n",
+    "utf8",
+  );
+  const ctx = buildSubagentContext({
+    role: "highlights",
+    inputPath,
+    outputPath: join(dir, "highlights.json"),
+    callRef: "highlights:15:v1",
+  });
+  const userText = String(ctx.messages[0].content);
+  assert.match(ctx.systemPrompt ?? "", /entryId/);
+  assert.match(ctx.systemPrompt ?? "", /禁止自行计算或输出 timestampMs/);
+  assert.ok(userText.includes("entry_count: 2"));
+  assert.ok(userText.includes("1\t00:08\t[主持] 开场欢迎"));
+  assert.ok(userText.includes("2\t01:10:59\t[嘉宾] 赛后总结"));
+  assert.equal(userText.includes("-->"), false);
+  rmSync(dir, { recursive: true, force: true });
+});
+
 test("复核角色子任务落盘补丁 JSON 并支持同 callRef 复用", async () => {
   const dir = mkdtempSync(join(tmpdir(), "sub-test-"));
   const { faux, models } = makeFaux();

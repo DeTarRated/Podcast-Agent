@@ -965,7 +965,11 @@ def inbox(conn: sqlite3.Connection) -> dict:
             (
                 SELECT d.status FROM delivery d
                 WHERE d.episode_id = e.id ORDER BY d.id DESC LIMIT 1
-            ) AS delivery_status
+            ) AS delivery_status,
+            (
+                SELECT d.error FROM delivery d
+                WHERE d.episode_id = e.id ORDER BY d.id DESC LIMIT 1
+            ) AS delivery_error
         FROM episode e
         JOIN review_revision r ON r.episode_id = e.id AND r.is_current = 1
         WHERE (
@@ -1030,6 +1034,11 @@ def detail(conn: sqlite3.Connection, *, episode_id: int) -> dict:
     data["candidates"] = [dict(row) for row in candidates]
     current_delivery = delivery_state.current_for(conn, episode_id)
     data["current_delivery"] = dict(current_delivery) if current_delivery is not None else None
+    latest_delivery = conn.execute(
+        "SELECT * FROM delivery WHERE episode_id = ? ORDER BY id DESC LIMIT 1",
+        (episode_id,),
+    ).fetchone()
+    data["latest_delivery"] = dict(latest_delivery) if latest_delivery is not None else None
     return data
 
 

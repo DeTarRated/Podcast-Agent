@@ -76,9 +76,11 @@ const ROLE_PROMPTS: Record<string, string> = {
   research:
     "你是补缺调研。只查 gaps.md 里列出的缺口，每项给出译名建议与来源 URL，不发散。",
   highlights:
-    "你是播客看点编辑。根据已批准字幕生成简洁中文看点。" +
-    "只输出一个 JSON object，不要 Markdown 或解释：{\"summary\":\"本期摘要\",\"items\":[{\"text\":\"看点内容\",\"timestampMs\":123456}]}。" +
-    "timestampMs 必须使用字幕中实际存在的毫秒时间点，不得编造；summary 为字符串，items 为数组。",
+    "你是播客看点编辑。根据已批准字幕提炼 3–10 条简洁中文看点。\n" +
+    "【输出格式硬性要求】只输出一个 JSON object，不要 Markdown 代码块或任何解释文字，结构严格如下：\n" +
+    '{"summary":"本期摘要","items":[{"text":"看点内容","entryId":12}]}\n' +
+    "规则：entryId 必须是输入中实际存在的正整数条目编号（1..entry_count），指向该看点开始讨论的字幕条目；" +
+    "禁止编造或越界 entryId，禁止自行计算或输出 timestampMs；summary 为非空字符串，items 为按时间先后排列的数组。",
 };
 
 // ---- 测试注入的模拟行为（生产路径为空）----
@@ -114,20 +116,25 @@ export function buildSubagentContext(input: SubagentInput): ModelContext {
     ? "\n\n以下是你必须先读的规范与上下文：\n" + contextParts.join("\n\n")
     : "");
 
-  // 按 SRT 原顺序解析条目并剥离时间轴，赋予在当前输入版本内稳定的 1..N 条目 ID
-  const parseSrtEntries = (srt: string): Array<{ id: number; text: string }> => {
+  // 按 SRT 原顺序解析条目并剥离时间轴，赋予在当前输入版本内稳定的 1..N 条目 ID（同时提取 HH:MM:SS / MM:SS 起始时间供看点参考）
+  const parseSrtEntries = (srt: string): Array<{ id: number; startLabel: string; text: string }> => {
     const normalized = srt.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n").replace(/\r/g, "\n").trim();
     if (!normalized) return [];
     const blocks = normalized.split(/\n[ \t]*\n/);
-    const entries: Array<{ id: number; text: string }> = [];
-    const timeLine = /^\d{1,2}:\d{2}:\d{2}[,.]\d{1,3}\s*-->\s*\d{1,2}:\d{2}:\d{2}[,.]\d{1,3}$/;
+    const entries: Array<{ id: number; startLabel: string; text: string }> = [];
+    const timeLine = /^(\d{1,2}):(\d{2}):(\d{2})[,.]\d{1,3}\s*-->\s*\d{1,2}:\d{2}:\d{2}[,.]\d{1,3}$/;
     for (const block of blocks) {
       const rows = block.split("\n");
       const timeIndex = rows.findIndex((row) => timeLine.test(row.trim()));
       if (timeIndex < 0) continue;
+      const match = timeLine.exec(rows[timeIndex].trim());
+      const hours = match ? Number(match[1]) : 0;
+      const startLabel = match
+        ? (hours > 0 ? `${String(hours).padStart(2, "0")}:${match[2]}:${match[3]}` : `${match[2]}:${match[3]}`)
+        : "00:00";
       const text = rows.slice(timeIndex + 1).map((row) => row.trim()).filter(Boolean).join(" ");
       if (!text) continue;
-      entries.push({ id: entries.length + 1, text });
+      entries.push({ id: entries.length + 1, startLabel, text });
     }
     return entries;
   };
@@ -153,7 +160,14 @@ export function buildSubagentContext(input: SubagentInput): ModelContext {
       `待复核译文版本信息（补丁 JSON 必须原样回填）：\nbase_sha256: ${baseSha256}\nentry_count: ${reviewEntries.length}\n\n` +
       `待复核译文（格式为「条目ID<TAB>当前译文」，只输出需要修改的条目补丁 JSON）：\n${reviewBody}`;
   } else if (input.role === "highlights") {
-    userContent = `节目元数据与参考：\n${references}\n\n已批准字幕：\n${sourceText}`;
+    const highlightEntries = parseSrtEntries(sourceText);
+    const highlightBody = highlightEntries.length > 0
+      ? highlightEntries.map((entry) => `${entry.id}\t${entry.startLabel}\t${entry.text}`).join("\n")
+      : sourceText;
+    userContent =
+      `节目元数据与参考：\n${references}\n\n` +
+      `entry_count: ${highlightEntries.length}\n\n` +
+      `已批准字幕（格式为「条目ID<TAB>时间<TAB>译文」，每条看点请用 entryId 指定对应条目编号）：\n${highlightBody}`;
   } else {
     userContent = `调研以下缺口：\n${sourceText}`;
   }

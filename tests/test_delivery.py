@@ -184,6 +184,19 @@ def test_missing_highlights_returns_dispatch_then_resumes(conn, tmp_path):
     assert completed["published"] == 1
 
 
+def test_republish_same_subtitle_after_template_change_does_not_collide(conn, tmp_path):
+    seeded = _seed_approved(conn, tmp_path)
+    artifact = conn.execute("SELECT * FROM artifact WHERE id=?", (seeded["artifact_id"],)).fetchone()
+    _, legacy_html_path = publish.highlights_paths(artifact)
+    legacy_html_path.parent.mkdir(parents=True, exist_ok=True)
+    # 模拟旧模板留下的同名本地 HTML，不应阻塞新版内容寻址交付
+    legacy_html_path.write_text("<html>old template</html>", encoding="utf-8")
+    store = FakeStore()
+    result = publish.publish_approved(conn, now=LATER, store=store)
+    assert result["published"] == 1
+    assert episode.get(conn, seeded["episode_id"])["status"] == "delivered"
+
+
 def test_partial_upload_failure_retries_same_delivery(conn, tmp_path):
     seeded = _seed_approved(conn, tmp_path)
     store = FakeStore()

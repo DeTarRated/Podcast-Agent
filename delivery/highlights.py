@@ -49,7 +49,7 @@ def validate_highlights(value: str | Mapping, entries: list[Entry]) -> dict:
 
 
 def align_timestamps(value: str | Mapping, entries: list[Entry], *, max_delta_ms: int = 3000) -> dict:
-    """将字幕间隙中的模型时间点吸附到最近字幕起点，超限拒绝，不重新调用模型。"""
+    """优先将 entryId 确定性映射为对应字幕起点；兼容旧版 timestampMs 并在短间隙内吸附。"""
     if isinstance(value, str):
         try:
             value = json.loads(value)
@@ -62,6 +62,13 @@ def align_timestamps(value: str | Mapping, entries: list[Entry], *, max_delta_ms
         if not isinstance(item, Mapping):
             raise HighlightsError("看点条目必须是 object")
         copied = dict(item)
+        if "entryId" in copied:
+            entry_id = copied.pop("entryId")
+            if isinstance(entry_id, bool) or not isinstance(entry_id, int) or entry_id < 1 or entry_id > len(entries):
+                raise HighlightsError(f"看点 entryId 超出字幕范围: {entry_id}")
+            copied["timestampMs"] = entries[entry_id - 1].start
+            aligned_items.append(copied)
+            continue
         timestamp = copied.get("timestampMs")
         if isinstance(timestamp, int) and not isinstance(timestamp, bool) and not any(
             entry.start <= timestamp <= entry.end for entry in entries

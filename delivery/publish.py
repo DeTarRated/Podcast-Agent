@@ -206,12 +206,14 @@ def _publish_one(conn, approval: sqlite3.Row, store, now: str) -> dict:
         return {"status": "failed", "error": delivery["error"]}
     episode = conn.execute("SELECT * FROM episode WHERE id = ?", (approval["episode_id"],)).fetchone()
     artifact, subtitle_path = _artifact(conn, approval["episode_id"], approval["artifact_id"])
-    json_path, html_path = highlights_paths(artifact)
+    json_path, _ = highlights_paths(artifact)
     if not json_path.exists():
         return _waiting_highlights(conn, delivery, approval, artifact, subtitle_path, json_path, now)
     entries = srt_override.parse_srt(subtitle_path.read_text(encoding="utf-8-sig"))
     highlights = load_validated(json_path, entries)
     html_payload = render_highlights_html(episode, highlights).encode("utf-8")
+    highlights_digest = hashlib.sha256(html_payload).hexdigest()
+    html_path = json_path.parent / f"{HIGHLIGHTS_VERSION}-{artifact['sha256']}-{highlights_digest}.html"
     srt_override.write_create_only(html_path, html_payload)
     audio_path, audio_sha = _audio(conn, episode)
     if store is None:
@@ -220,7 +222,6 @@ def _publish_one(conn, approval: sqlite3.Row, store, now: str) -> dict:
     prefix = f"episodes/{_slug(approval['guid'])}"
     audio_key = f"{prefix}/audio-{audio_sha}.mp3"
     subtitle_key = f"{prefix}/subtitles/zh-{approval['sha256']}.srt"
-    highlights_digest = hashlib.sha256(html_payload).hexdigest()
     highlights_key = f"{prefix}/highlights/{HIGHLIGHTS_VERSION}-{approval['sha256']}-{highlights_digest}.html"
     with conn:
         conn.execute(

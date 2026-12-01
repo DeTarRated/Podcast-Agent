@@ -47,6 +47,28 @@ def test_timestamp_in_gap_is_aligned_but_distant_timestamp_is_rejected(tmp_path)
         load_validated(path, _entries())
 
 
+def test_entry_id_resolves_deterministically_and_rejects_out_of_range(tmp_path):
+    path = tmp_path / "highlights_entry_id.json"
+    path.write_text(
+        '{"summary":"摘要","items":[{"text":"第一段","entryId":1},{"text":"第二段","entryId":2}]}',
+        encoding="utf-8",
+    )
+    loaded = load_validated(path, _entries())
+    assert loaded == {
+        "summary": "摘要",
+        "items": [
+            {"text": "第一段", "timestampMs": 1000},
+            {"text": "第二段", "timestampMs": 4000},
+        ],
+    }
+    for bad in ('{"summary":"x","items":[{"text":"x","entryId":0}]}',
+                '{"summary":"x","items":[{"text":"x","entryId":3}]}',
+                '{"summary":"x","items":[{"text":"x","entryId":true}]}'):
+        path.write_text(bad, encoding="utf-8")
+        with pytest.raises(HighlightsError, match="entryId"):
+            load_validated(path, _entries())
+
+
 def test_fixed_template_escapes_content_and_links_time():
     rendered = render_highlights_html(
         {"title": "<script>alert(1)</script>", "feed": "feed&name"},

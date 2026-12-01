@@ -1254,6 +1254,12 @@
         confPill.append(element("strong", {}, String(conflictTotal)), element("span", {}, "期有冲突"));
         stats.append(confPill);
       }
+      const deliveryFailedTotal = allItems.filter((ep) => ep.delivery_status === "failed").length;
+      if (deliveryFailedTotal > 0) {
+        const failPill = element("span", { className: "stat-pill" });
+        failPill.append(element("strong", {}, String(deliveryFailedTotal)), element("span", {}, "期交付失败"));
+        stats.append(failPill);
+      }
       hero.append(heroCopy, stats);
 
       const filterBar = element("div", { className: "filter-bar" });
@@ -1267,6 +1273,7 @@
         ["all", "全部"],
         ["reviewing", "待审核"],
         ["conflicts", "有冲突"],
+        ["delivery_failed", "交付失败"],
         ["rejected", "已驳回"],
         ["approved", "待交付"],
       ];
@@ -1294,6 +1301,7 @@
         const q = inboxState.query.trim().toLowerCase();
         const filtered = allItems.filter((ep) => {
           if (inboxState.filter === "conflicts" && !ep.has_conflicts) return false;
+          if (inboxState.filter === "delivery_failed" && ep.delivery_status !== "failed") return false;
           if (["reviewing", "rejected", "approved"].includes(inboxState.filter) && ep.status !== inboxState.filter) return false;
           if (!q) return true;
           return `${ep.title || ""} ${formatFeedName(ep.feed)} ${ep.feed || ""}`.toLowerCase().includes(q);
@@ -1322,10 +1330,22 @@
             element("h2", {}, episode.title || episode.guid),
             element("p", { className: "muted", attributes: { title: episode.feed || "" } }, `${formatFeedName(episode.feed)} · 发布于 ${formatDate(episode.published_at)}`),
           );
+          if (episode.delivery_status === "failed" && episode.delivery_error) {
+            body.append(element("p", {
+              className: "muted",
+              attributes: { style: "margin-top:6px;color:var(--danger-text);font-size:12.5px;" },
+            }, `交付失败原因：${episode.delivery_error}`));
+          }
 
           const meta = element("div", { className: "badges" });
           const statusClass = episode.status === "rejected" ? "badge gold" : "badge";
           meta.append(element("span", { className: statusClass }, STATUS_LABELS[episode.status] || episode.status));
+          if (episode.delivery_status === "failed") {
+            meta.append(element("span", {
+              className: "badge danger",
+              attributes: { title: episode.delivery_error || "交付阶段出错，未自动重试" },
+            }, "交付失败"));
+          }
           if (episode.has_conflicts) {
             meta.append(element("span", { className: "badge danger" }, "存在冲突"));
           }
@@ -1797,6 +1817,14 @@
 
     const conflictPanel = renderConflictPanel(detail, audio, scrollToTime);
     const parts = [breadcrumb, hero, metaControlBar];
+    if (detail.latest_delivery?.status === "failed") {
+      const failPanel = element("section", { className: "panel conflict-panel" });
+      failPanel.append(
+        element("h2", {}, "最近一次交付失败"),
+        element("p", { style: "margin:8px 0 0;" }, detail.latest_delivery.error || "交付过程出现错误，未自动重试，请排查后重新触发交付。"),
+      );
+      parts.push(failPanel);
+    }
     if (conflictPanel) parts.push(conflictPanel);
     if (rejectPanel) parts.push(rejectPanel);
     parts.push(toolbar, cueList);
