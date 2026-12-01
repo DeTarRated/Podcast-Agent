@@ -345,6 +345,33 @@ function syntheticError(model: Model<any>, error: unknown): AssistantMessage {
   };
 }
 
+function sanitizeUpstreamError(raw: unknown, maxLen = 300): string {
+  if (typeof raw !== "string") return "";
+  const cleaned = raw
+    .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, "Bearer ***")
+    .replace(/sk-[A-Za-z0-9_-]{8,}/g, "sk-***")
+    .replace(/\s+/g, " ")
+    .trim();
+  return cleaned.length > maxLen ? `${cleaned.slice(0, maxLen)}...` : cleaned;
+}
+
+function guardStopErrorMessage(message: AssistantMessage): string {
+  const base = `模型请求结果/费用超出预算契约，停止自动调用: ${message.stopReason}`;
+  const detail = sanitizeUpstreamError(message.errorMessage);
+  return detail ? `${base} (${detail})` : base;
+}
+
+function guardStopBasis(
+  baseBasis: string,
+  message: AssistantMessage,
+  overReserved: boolean,
+  tokenOverrun: boolean,
+): string {
+  const detail = sanitizeUpstreamError(message.errorMessage, 160).replace(/;/g, ",");
+  const suffix = detail ? `;upstream_error=${detail}` : "";
+  return `${baseBasis};guard_stop=${message.stopReason};estimate_overrun=${overReserved};token_overrun=${tokenOverrun}${suffix}`;
+}
+
 export function budgetModels(
   models: Models,
   scope: ModelBudgetScope,
@@ -414,11 +441,10 @@ export function budgetModels(
       const tokenOverrun = usage.input + usage.cacheRead + usage.cacheWrite > model.contextWindow || usage.output > model.maxTokens;
       if (message.stopReason === "error" || message.stopReason === "aborted" || message.stopReason === "deferred" || overReserved || tokenOverrun) {
         const amount = settled.actualCost === undefined ? price.estimate : Math.max(price.estimate, settled.actualCost);
-        const basisWithError = `${settled.basis};guard_stop=${message.stopReason};` +
-          `estimate_overrun=${overReserved};token_overrun=${tokenOverrun}`;
+        const basisWithError = guardStopBasis(settled.basis, message, overReserved, tokenOverrun);
         await persistOutcome(metadata, "unknown", basisWithError, amount, commandRunner);
         finished = true;
-        throw new Error(`模型请求结果/费用超出预算契约，停止自动调用: ${message.stopReason}`);
+        throw new Error(guardStopErrorMessage(message));
       }
       const amount = settled.actualCost === undefined ? price.estimate : settled.actualCost;
       await persistOutcome(metadata, "success", settled.basis, amount, commandRunner);
@@ -543,10 +569,10 @@ async function startStream(
     const tokenOverrun = usage.input + usage.cacheRead + usage.cacheWrite > model.contextWindow || usage.output > model.maxTokens;
     if (message.stopReason === "error" || message.stopReason === "aborted" || message.stopReason === "deferred" || overReserved || tokenOverrun) {
       const amount = settled.actualCost === undefined ? price.estimate : Math.max(price.estimate, settled.actualCost);
-      const basisWithError = `${settled.basis};guard_stop=${message.stopReason};estimate_overrun=${overReserved};token_overrun=${tokenOverrun}`;
+      const basisWithError = guardStopBasis(settled.basis, message, overReserved, tokenOverrun);
       await persistOutcome(metadata, "unknown", basisWithError, amount, commandRunner);
       finished = true;
-      const errorMessage = syntheticError(model, `模型请求结果/费用超出预算契约，停止自动调用: ${message.stopReason}`);
+      const errorMessage = syntheticError(model, guardStopErrorMessage(message));
       if (!started) output.push({ type: "start", partial: errorMessage });
       output.push({ type: "error", reason: "error", error: errorMessage });
       return;

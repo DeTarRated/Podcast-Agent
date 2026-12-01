@@ -121,10 +121,13 @@ async function runDeliveryLocked(
         }));
       });
       if (childResult.status === "failed") {
+        const stderrText = typeof childResult.stderr === "string" ? childResult.stderr.trim() : "";
+        const errorDetail = childResult.error
+          ?? (stderrText ? `highlights 子进程失败: ${stderrText.slice(-400)}` : "highlights 子进程失败");
         await commandJson(
           runner,
           ["run", "python", "-m", "delivery.cli", "mark-highlights-failed"],
-          JSON.stringify({ approval_id: approvalId, error: childResult.error ?? "highlights 子进程失败" }),
+          JSON.stringify({ approval_id: approvalId, error: errorDetail }),
         );
       }
       results.push({ episode_id: episodeId, approval_id: approvalId, ...childResult });

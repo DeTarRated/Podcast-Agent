@@ -632,3 +632,55 @@ test("长 SRT 复核补丁协议的预授权与 claim 使用同一输入估算�
   await guarded.completeSimple(bigModel, freshContext, {});
   assert.equal(f.status(), "success");
 });
+
+test("上游返回 stopReason=error 时脱敏透出原始错误信息并写入账本 basis", async () => {
+  setPriceEnv();
+  const rawError = "402 Insufficient Balance; auth=Bearer sk-secret1234567890";
+  const errorMsg = (): AssistantMessage => ({
+    ...message("error"),
+    usage: {
+      input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    },
+    errorMessage: rawError,
+  });
+
+  const fComplete = fixture();
+  const completeModels = {
+    ...fComplete.models,
+    completeSimple: async () => errorMsg(),
+  } as unknown as Models;
+  const guardedComplete = budgetModels(completeModels, { episodeId: 17 }, fComplete.deps);
+  await assert.rejects(
+    guardedComplete.completeSimple(model, { messages: [{ role: "user", content: "hi", timestamp: 1 }] } as never, {}),
+    (err: Error) => {
+      assert.match(err.message, /402 Insufficient Balance/);
+      assert.equal(err.message.includes("sk-secret1234567890"), false);
+      return true;
+    },
+  );
+  assert.match(fComplete.settlements[0]?.basis ?? "", /upstream_error=402 Insufficient Balance/);
+  assert.equal((fComplete.settlements[0]?.basis ?? "").includes("sk-secret1234567890"), false);
+
+  const fStream = fixture();
+  const streamModels = {
+    ...fStream.models,
+    streamSimple: () => {
+      const s = createAssistantMessageEventStream();
+      queueMicrotask(() => {
+        const msg = errorMsg();
+        s.push({ type: "error", reason: "error", error: msg });
+        s.end(msg);
+      });
+      return s;
+    },
+  } as unknown as Models;
+  const guardedStream = budgetModels(streamModels, { episodeId: 17 }, fStream.deps);
+  const finalMsg = await guardedStream.streamSimple(
+    model, { messages: [{ role: "user", content: "hi", timestamp: 2 }] } as never, {},
+  ).result();
+  assert.equal(finalMsg.stopReason, "error");
+  assert.match(finalMsg.errorMessage ?? "", /402 Insufficient Balance/);
+  assert.equal((finalMsg.errorMessage ?? "").includes("sk-secret1234567890"), false);
+  assert.match(fStream.settlements[0]?.basis ?? "", /upstream_error=402 Insufficient Balance/);
+});
