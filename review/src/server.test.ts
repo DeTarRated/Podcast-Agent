@@ -243,6 +243,8 @@ test("多用户登录、会话与退出流程", async () => {
   try {
     const loginPage = await app.inject({ method: "GET", url: "/login.html" });
     assert.equal(loginPage.statusCode, 200);
+    const versionedCss = await app.inject({ method: "GET", url: "/styles.css?v=20261130b" });
+    assert.equal(versionedCss.statusCode, 200);
     const denied = await app.inject({ method: "GET", url: "/api/review/episodes" });
     assert.equal(denied.statusCode, 401);
     const loggedIn = await app.inject({

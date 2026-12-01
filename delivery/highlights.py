@@ -6,8 +6,10 @@ from __future__ import annotations
 
 import html
 import json
+import re
 from pathlib import Path
 from typing import Mapping
+from urllib.parse import unquote, urlparse
 
 from pipeline.override import Entry
 
@@ -86,12 +88,40 @@ def _time_link(milliseconds: int) -> str:
     return f"{hours:02d}:{minutes:02d}:{secs:02d}"
 
 
+_FEED_WORDS = {
+    "premierleague": "Premier League",
+    "skysports": "Sky Sports",
+    "pl": "PL",
+    "efl": "EFL",
+    "fc": "FC",
+    "bbc": "BBC",
+}
+
+
+def _format_feed_name(raw_feed: object) -> str:
+    value = str(raw_feed or "").strip()
+    if not value or not re.match(r"^https?://", value, re.IGNORECASE):
+        return value
+    parsed = urlparse(value)
+    segments = [seg for seg in parsed.path.split("/") if seg]
+    slug = segments[-1] if segments else parsed.netloc
+    slug = re.sub(r"\.(xml|rss|atom|json)$", "", slug, flags=re.IGNORECASE)
+    if slug.lower() in {"feed", "rss", "podcast"} and len(segments) > 1:
+        slug = segments[-2]
+    words = [
+        _FEED_WORDS.get(part.lower(), part[:1].upper() + part[1:])
+        for part in re.split(r"[-_\s]+", unquote(slug))
+        if part
+    ]
+    return " ".join(words) or parsed.netloc
+
+
 def render_highlights_html(episode: Mapping, highlights: dict) -> str:
     """固定模板；所有来自模型、RSS 与人工的文本均 HTML 转义。"""
     if not isinstance(episode, Mapping):
         episode = dict(episode)
     title = html.escape(str(episode.get("title") or episode.get("guid") or "播客节目"))
-    feed = html.escape(str(episode.get("feed") or ""))
+    feed = html.escape(_format_feed_name(episode.get("feed")))
     published_raw = episode.get("published_at")
     published = html.escape(str(published_raw)[:10]) if published_raw else ""
     summary = html.escape(highlights["summary"])

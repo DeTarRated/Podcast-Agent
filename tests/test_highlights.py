@@ -58,3 +58,12 @@ def test_fixed_template_escapes_content_and_links_time():
     assert "&lt;img src=x&gt;" in rendered
     assert "feed&amp;name" in rendered
     assert 'href="?t=4"' in rendered
+
+
+def test_fixed_template_formats_rss_feed_url():
+    rendered = render_highlights_html(
+        {"title": "Match Review", "feed": "https://feeds.captivate.fm/sky-sports-premierleague/"},
+        {"summary": "摘要", "items": [{"text": "看点", "timestampMs": 4000}]},
+    )
+    assert "Sky Sports Premier League" in rendered
+    assert "https://feeds.captivate.fm" not in rendered

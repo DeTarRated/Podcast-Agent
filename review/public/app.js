@@ -236,8 +236,49 @@
     return hash;
   }
 
+  const FEED_WORD_MAP = {
+    premierleague: "Premier League",
+    skysports: "Sky Sports",
+    pl: "PL",
+    efl: "EFL",
+    fc: "FC",
+    bbc: "BBC",
+    f1: "F1",
+    nba: "NBA",
+    nfl: "NFL",
+    ufc: "UFC",
+    uk: "UK",
+    us: "US",
+  };
+
+  function formatFeedName(rawFeed) {
+    const value = String(rawFeed || "").trim();
+    if (!value) return "未分类节目源";
+    if (!/^https?:\/\//i.test(value)) return value;
+    try {
+      const parsed = new URL(value);
+      const segments = parsed.pathname.split("/").filter(Boolean);
+      let slug = segments.length > 0 ? segments[segments.length - 1] : parsed.hostname;
+      slug = slug.replace(/\.(xml|rss|atom|json)$/i, "");
+      if (slug === "feed" || slug === "rss" || slug === "podcast") {
+        slug = segments.length > 1 ? segments[segments.length - 2] : parsed.hostname;
+      }
+      const words = decodeURIComponent(slug)
+        .split(/[-_\s]+/)
+        .filter(Boolean)
+        .map((word) => {
+          const lower = word.toLowerCase();
+          if (FEED_WORD_MAP[lower]) return FEED_WORD_MAP[lower];
+          return word.charAt(0).toUpperCase() + word.slice(1);
+        });
+      return words.join(" ") || parsed.hostname;
+    } catch (_) {
+      return value;
+    }
+  }
+
   function createFeedEmblem(feedName) {
-    const name = String(feedName || "播客").trim();
+    const name = formatFeedName(feedName);
     const [c1, c2] = FEED_PALETTES[hashString(name) % FEED_PALETTES.length];
     const words = name.replace(/[^A-Za-z0-9\u4e00-\u9fa5\s]/g, " ").trim().split(/\s+/).filter(Boolean);
     let monogram = "播";
@@ -674,7 +715,7 @@
 
       const feedCounts = new Map();
       for (const item of allItems) {
-        const key = item.feed || "未分类节目源";
+        const key = formatFeedName(item.feed);
         feedCounts.set(key, (feedCounts.get(key) || 0) + 1);
       }
 
@@ -757,10 +798,10 @@
       function paintGrid() {
         const q = libraryState.query.trim().toLowerCase();
         const filtered = allItems.filter((item) => {
-          const feed = item.feed || "未分类节目源";
+          const feed = formatFeedName(item.feed);
           if (libraryState.feed && feed !== libraryState.feed) return false;
           if (!q) return true;
-          const haystack = `${item.title || ""} ${item.feed || ""} ${item.summary || ""}`.toLowerCase();
+          const haystack = `${item.title || ""} ${feed} ${item.feed || ""} ${item.summary || ""}`.toLowerCase();
           return haystack.includes(q);
         });
 
@@ -796,7 +837,7 @@
           const heading = element("div", { className: "lib-card-heading" });
           const meta = element("div", { className: "lib-card-meta" });
           meta.append(
-            element("span", { className: "lib-feed-name" }, episode.feed || "未分类"),
+            element("span", { className: "lib-feed-name", attributes: { title: episode.feed || "" } }, formatFeedName(episode.feed)),
             element("span", {}, "·"),
             element("span", { attributes: { title: formatDate(episode.published_at) } }, formatShortDate(episode.published_at)),
           );
@@ -859,8 +900,9 @@
       ? options.startAt
       : savedProgress ? savedProgress.time : 0;
 
+    const feedLabel = formatFeedName(detail.episode.feed);
     const audio = mountPlayback(detail.audio_url, episodeTitle, {
-      feed: detail.episode.feed || "私人播客库",
+      feed: feedLabel,
       route: `#/library/episodes/${detail.episode.id}`,
       highlights: detail.highlights?.items || [],
       startAt: initialSeek,
@@ -876,7 +918,7 @@
     const heroInfo = element("div", {});
     const metaRow = element("div", { className: "episode-meta-row" });
     metaRow.append(
-      element("span", { className: "badge" }, detail.episode.feed || "私人播客"),
+      element("span", { className: "badge", attributes: { title: detail.episode.feed || "" } }, feedLabel),
       element("span", { attributes: { title: formatDate(detail.episode.published_at) } }, formatShortDate(detail.episode.published_at)),
     );
     const durLabel = formatDurationLabel(detail.episode.duration_secs);
@@ -985,7 +1027,7 @@
     copyBtn.addEventListener("click", async () => {
       const lines = [
         `# ${episodeTitle}`,
-        detail.episode.feed ? `节目源：${detail.episode.feed}` : "",
+        detail.episode.feed ? `节目源：${formatFeedName(detail.episode.feed)}` : "",
         "",
         detail.highlights?.summary || "",
         "",
@@ -1254,7 +1296,7 @@
           if (inboxState.filter === "conflicts" && !ep.has_conflicts) return false;
           if (["reviewing", "rejected", "approved"].includes(inboxState.filter) && ep.status !== inboxState.filter) return false;
           if (!q) return true;
-          return `${ep.title || ""} ${ep.feed || ""}`.toLowerCase().includes(q);
+          return `${ep.title || ""} ${formatFeedName(ep.feed)} ${ep.feed || ""}`.toLowerCase().includes(q);
         });
 
         if (filtered.length === 0) {
@@ -1278,7 +1320,7 @@
           const body = element("div", { className: "episode-card-body" });
           body.append(
             element("h2", {}, episode.title || episode.guid),
-            element("p", { className: "muted" }, `${episode.feed} · 发布于 ${formatDate(episode.published_at)}`),
+            element("p", { className: "muted", attributes: { title: episode.feed || "" } }, `${formatFeedName(episode.feed)} · 发布于 ${formatDate(episode.published_at)}`),
           );
 
           const meta = element("div", { className: "badges" });
@@ -1340,8 +1382,9 @@
     const episodeTitle = detail.episode.title || detail.episode.guid;
     setPageTitle(`审核 · ${episodeTitle}`);
 
+    const reviewFeedLabel = formatFeedName(detail.episode.feed);
     const audio = mountPlayback(`/api/episodes/${detail.episode_id}/audio`, episodeTitle, {
-      feed: `审核校对 · ${detail.episode.feed || ""}`,
+      feed: `审核校对 · ${reviewFeedLabel}`,
       route: `#/episodes/${detail.episode_id}`,
     });
 
@@ -1352,7 +1395,7 @@
     const heroInfo = element("div", {});
     const metaRow = element("div", { className: "episode-meta-row" });
     metaRow.append(
-      element("span", { className: "badge neutral" }, detail.episode.feed || "播客"),
+      element("span", { className: "badge neutral", attributes: { title: detail.episode.feed || "" } }, reviewFeedLabel),
       element("span", {}, formatDate(detail.episode.published_at)),
       element("span", {}, "·"),
       element("span", {}, `${detail.cues.length} 条字幕`),

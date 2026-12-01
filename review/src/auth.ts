@@ -149,7 +149,8 @@ function multiUserHook(config: AuthConfig) {
   }
 
   return async function authHook(request: FastifyRequest, reply: FastifyReply): Promise<void> {
-    const url = request.raw.url ?? "";
+    const rawUrl = request.raw.url ?? "";
+    const url = rawUrl.split("?")[0];
     if (url === "/api/health" || url === "/login" || url === "/login.html" ||
         url === "/styles.css" || url === "/app.js" || url === "/player.js") {
       if (url === "/login" && request.method === "POST") {
