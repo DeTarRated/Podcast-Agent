@@ -61,6 +61,55 @@ def disable(conn: sqlite3.Connection, feed_id: int, *, now: Optional[str] = None
     conn.commit()
 
 
+def enable(conn: sqlite3.Connection, feed_id: int, *, now: Optional[str] = None) -> None:
+    timestamp = now or utcnow_iso()
+    cur = conn.execute(
+        "UPDATE feed SET enabled = 1, updated_at = ? WHERE id = ?",
+        (timestamp, feed_id),
+    )
+    if cur.rowcount == 0:
+        conn.rollback()
+        raise ValueError(f"feed 不存在: {feed_id}")
+    conn.commit()
+
+
+def update(
+    conn: sqlite3.Connection,
+    feed_id: int,
+    *,
+    name: Optional[str] = None,
+    show_name: Optional[str] = None,
+    enabled: Optional[bool] = None,
+    clear_show_name: bool = False,
+    now: Optional[str] = None,
+) -> sqlite3.Row:
+    existing = get(conn, feed_id)
+    if existing is None:
+        raise ValueError(f"feed 不存在: {feed_id}")
+    next_name = existing["name"]
+    if name is not None:
+        if not name.strip():
+            raise ValueError("feed 名称不能为空")
+        next_name = name.strip()
+    next_show = existing["show_name"]
+    if clear_show_name:
+        next_show = None
+    elif show_name is not None:
+        next_show = show_name.strip() or None
+    next_enabled = int(bool(existing["enabled"])) if enabled is None else int(bool(enabled))
+    timestamp = now or utcnow_iso()
+    conn.execute(
+        """
+        UPDATE feed
+        SET name = ?, show_name = ?, enabled = ?, updated_at = ?
+        WHERE id = ?
+        """,
+        (next_name, next_show, next_enabled, timestamp, feed_id),
+    )
+    conn.commit()
+    return get(conn, feed_id)
+
+
 def record_success(
     conn: sqlite3.Connection,
     feed_id: int,

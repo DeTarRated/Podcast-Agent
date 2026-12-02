@@ -272,6 +272,95 @@ test("多用户登录、会话与退出流程", async () => {
   }
 });
 
+test("订阅与发现管理 API 路由到 discover.manage_cli 并拒绝普通 viewer 用户", async () => {
+  const calls: Array<{ command: string; module: string | undefined; payload: Record<string, unknown> }> = [];
+  const app = buildApp({
+    auth: AUTH,
+    pythonRunner: async (command, payload, options) => {
+      calls.push({ command, module: options?.module, payload });
+      if (command === "feeds-list") return { items: [], count: 0 } as any;
+      if (command === "feed-add") return { feed: { id: 1, name: payload.name, feed_url: payload.feed_url, enabled: true } } as any;
+      if (command === "policy-get" || command === "policy-save") {
+        return { policy: { version: 1, topics: { chelsea: { label: "Chelsea", aliases: [] } } }, source: "file", prompt_preview: "ok" } as any;
+      }
+      return { items: [], count: 0 } as any;
+    },
+  });
+  try {
+    const me = await app.inject({ method: "GET", url: "/api/me", headers: authorized() });
+    assert.equal(me.statusCode, 200);
+    assert.equal(me.json().is_admin, true);
+
+    const list = await app.inject({ method: "GET", url: "/api/discover/feeds", headers: authorized() });
+    assert.equal(list.statusCode, 200);
+
+    const added = await app.inject({
+      method: "POST",
+      url: "/api/discover/feeds",
+      headers: authorized(),
+      payload: { name: "Sky PL", feedUrl: "https://feeds.example.com/pl.xml" },
+    });
+    assert.equal(added.statusCode, 200);
+
+    const savedPolicy = await app.inject({
+      method: "PUT",
+      url: "/api/discover/policy",
+      headers: authorized(),
+      payload: {
+        version: 1,
+        scope: "男子一线队",
+        unknown_is_relevant: true,
+        topics: { chelsea: { label: "Chelsea", aliases: ["切尔西"] } },
+        default_topics: ["chelsea"],
+        feeds: {},
+        prefilter: { exclude_keywords: ["rugby"] },
+      },
+    });
+    assert.equal(savedPolicy.statusCode, 200);
+    assert.deepEqual(
+      calls.map((c) => [c.module, c.command]),
+      [
+        ["discover.manage_cli", "feeds-list"],
+        ["discover.manage_cli", "feed-add"],
+        ["discover.manage_cli", "policy-save"],
+      ],
+    );
+  } finally {
+    await app.close();
+  }
+
+  // 多用户 viewer 角色应被 403 拦截
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async () =>
+    new Response(
+      JSON.stringify({ status: "success", data: { id: 9, email: "viewer@example.com", role: "viewer" } }),
+      { status: 200 },
+    )) as typeof fetch;
+  const multiApp = buildApp({
+    auth: AUTH,
+    domainUrl: "http://domain",
+    domainToken: "internal",
+    multiUser: true,
+    pythonRunner: runnerWith(() => ({ items: [], count: 0 })),
+  });
+  try {
+    const viewerMe = await multiApp.inject({
+      method: "GET", url: "/api/me", headers: { cookie: "podcast_session=viewer-token" },
+    });
+    assert.equal(viewerMe.statusCode, 200);
+    assert.equal(viewerMe.json().is_admin, false);
+
+    const denied = await multiApp.inject({
+      method: "GET", url: "/api/discover/feeds", headers: { cookie: "podcast_session=viewer-token" },
+    });
+    assert.equal(denied.statusCode, 403);
+    assert.equal(denied.json().error.code, "forbidden");
+  } finally {
+    await multiApp.close();
+    globalThis.fetch = originalFetch;
+  }
+});
+
 test("本地音频支持 HEAD、Range、后缀 Range 与非法 Range", async () => {
   const workspace = mkdtempSync(join(tmpdir(), "review-media-"));
   const audio = join(workspace, "audio.mp3");

@@ -14,6 +14,7 @@ from fastapi.responses import JSONResponse
 
 from delivery.errors import DeliveryError
 from delivery.commands import dispatch as delivery_dispatch
+from discover.manage import DiscoverManageError, dispatch as discover_dispatch
 from pipeline.scribe import _load_dotenv
 from review.cli import dispatch as review_dispatch
 from review.domain_auth import require_domain_token
@@ -27,6 +28,10 @@ REVIEW_COMMANDS = {
     "revise-published", "auto-approve-due",
 }
 DELIVERY_COMMANDS = {"publish-approved", "mark-highlights-failed", "library", "detail"}
+DISCOVER_COMMANDS = {
+    "feeds-list", "feed-add", "feed-update", "feed-search", "feed-probe",
+    "policy-get", "policy-save",
+}
 
 
 @asynccontextmanager
@@ -93,6 +98,19 @@ def delivery_rpc(command: str, payload: dict, request: Request) -> dict:
         conn.close()
 
 
+@app.post("/rpc/discover/{command}")
+def discover_rpc(command: str, payload: dict, request: Request) -> dict:
+    _auth(request)
+    if command not in DISCOVER_COMMANDS:
+        return _failed("not_found", "未知 discover command", {})
+    conn = db.connect(db.default_db_path())
+    try:
+        data = discover_dispatch(conn, command, payload, now=_now())
+        return {"status": "success", "data": data}
+    finally:
+        conn.close()
+
+
 def _failed(code: str, message: str, details: dict) -> dict:
     return {"status": "failed", "error": {"code": code, "message": message, "details": details}}
 
@@ -104,6 +122,11 @@ async def review_error(_request, exc: ReviewError):
 
 @app.exception_handler(DeliveryError)
 async def delivery_error(_request, exc: DeliveryError):
+    return JSONResponse(_failed(exc.code, exc.message, exc.details))
+
+
+@app.exception_handler(DiscoverManageError)
+async def discover_error(_request, exc: DiscoverManageError):
     return JSONResponse(_failed(exc.code, exc.message, exc.details))
 
 

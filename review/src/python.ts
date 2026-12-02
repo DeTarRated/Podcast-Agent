@@ -21,7 +21,7 @@ export interface PythonRunOptions {
   dbPath?: string;
   now?: string;
   timeoutMs?: number;
-  module?: "review.cli" | "delivery.cli";
+  module?: "review.cli" | "delivery.cli" | "discover.manage_cli";
   domainUrl?: string;
   domainToken?: string;
   fetchImpl?: typeof fetch;
@@ -40,7 +40,12 @@ async function runDomain<T>(
   options: PythonRunOptions,
 ): Promise<T> {
   const module = options.module ?? "review.cli";
-  const area = module === "delivery.cli" ? "delivery" : "review";
+  const area =
+    module === "delivery.cli"
+      ? "delivery"
+      : module === "discover.manage_cli"
+        ? "discover"
+        : "review";
   const base = (options.domainUrl ?? process.env.PODCAST_DOMAIN_URL)?.replace(/\/$/, "");
   if (!base) throw new PythonCommandError("internal_error", "未配置领域服务地址");
   const token = options.domainToken ?? process.env.PODCAST_DOMAIN_TOKEN ?? "";

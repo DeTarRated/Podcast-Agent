@@ -99,15 +99,88 @@ const usageQuery = {
   },
 } as const;
 
+const feedParams = {
+  type: "object",
+  required: ["feedId"],
+  additionalProperties: false,
+  properties: { feedId: { type: "integer", minimum: 1 } },
+} as const;
+
+const feedAddBody = {
+  type: "object",
+  required: ["name", "feedUrl"],
+  additionalProperties: false,
+  properties: {
+    name: { type: "string", minLength: 1, maxLength: 120 },
+    feedUrl: { type: "string", minLength: 8, maxLength: 1000 },
+    showName: { anyOf: [{ type: "string", maxLength: 120 }, { type: "null" }] },
+    processExisting: { type: "boolean" },
+  },
+} as const;
+
+const feedUpdateBody = {
+  type: "object",
+  additionalProperties: false,
+  minProperties: 1,
+  properties: {
+    name: { type: "string", minLength: 1, maxLength: 120 },
+    showName: { anyOf: [{ type: "string", maxLength: 120 }, { type: "null" }] },
+    enabled: { type: "boolean" },
+  },
+} as const;
+
+const feedSearchQuery = {
+  type: "object",
+  required: ["q"],
+  additionalProperties: false,
+  properties: {
+    q: { type: "string", minLength: 1, maxLength: 120 },
+    limit: { type: "integer", minimum: 1, maximum: 15 },
+  },
+} as const;
+
+const feedProbeBody = {
+  type: "object",
+  required: ["feedUrl"],
+  additionalProperties: false,
+  properties: {
+    feedUrl: { type: "string", minLength: 8, maxLength: 1000 },
+  },
+} as const;
+
+const policySaveBody = {
+  type: "object",
+  required: ["version", "topics"],
+  additionalProperties: false,
+  properties: {
+    version: { type: "integer", const: 1 },
+    scope: { type: "string", minLength: 1, maxLength: 40 },
+    unknown_is_relevant: { type: "boolean" },
+    topics: { type: "object" },
+    default_topics: { type: "array", items: { type: "string" } },
+    feeds: { type: "object" },
+    prefilter: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        exclude_keywords: { type: "array", items: { type: "string" } },
+      },
+    },
+  },
+} as const;
+
 const errorStatus: Record<string, number> = {
   validation_error: 400,
   unauthorized: 401,
+  forbidden: 403,
   not_found: 404,
+  conflict: 409,
   stale_revision: 409,
   invalid_state: 409,
   override_conflict: 409,
   artifact_mismatch: 409,
   delivery_not_ready: 409,
+  probe_failed: 422,
   internal_error: 500,
 };
 
@@ -155,6 +228,18 @@ export function buildApp(options: AppOptions = {}): FastifyInstance {
       dbPath: options.dbPath, now: options.now, module: "delivery.cli",
       domainUrl: options.domainUrl, domainToken: options.domainToken,
     });
+  const discoverCall = <T = unknown>(command: string, payload: Record<string, unknown>, request?: FastifyRequest): Promise<T> =>
+    runner(command, scopedPayload(request, payload), {
+      dbPath: options.dbPath, now: options.now, module: "discover.manage_cli",
+      domainUrl: options.domainUrl, domainToken: options.domainToken,
+    });
+  const isAdmin = (request: FastifyRequest): boolean =>
+    !request.user || request.user.role === "owner" || request.user.role === "admin";
+  const assertAdmin = (request: FastifyRequest): void => {
+    if (!isAdmin(request)) {
+      throw new PythonCommandError("forbidden", "订阅与发现配置仅允许管理员访问");
+    }
+  };
 
   app.addHook("onRequest", createAuthHook(auth));
   app.post("/login", (request, reply) => loginWithDomain(auth, request, reply));
@@ -183,6 +268,80 @@ export function buildApp(options: AppOptions = {}): FastifyInstance {
   );
 
   app.get("/api/health", async () => ({ status: "ok" }));
+  app.get("/api/me", async (request) => ({
+    authenticated: true,
+    email: request.user?.email ?? null,
+    role: request.user?.role ?? "owner",
+    is_admin: isAdmin(request),
+  }));
+
+  app.get("/api/discover/feeds", async (request) => {
+    assertAdmin(request);
+    return discoverCall("feeds-list", {}, request);
+  });
+  app.post(
+    "/api/discover/feeds",
+    { schema: { body: feedAddBody } },
+    async (request) => {
+      assertAdmin(request);
+      const body = request.body as {
+        name: string;
+        feedUrl: string;
+        showName?: string | null;
+        processExisting?: boolean;
+      };
+      return discoverCall("feed-add", {
+        name: body.name,
+        feed_url: body.feedUrl,
+        show_name: body.showName ?? null,
+        process_existing: body.processExisting ?? false,
+      }, request);
+    },
+  );
+  app.patch(
+    "/api/discover/feeds/:feedId",
+    { schema: { params: feedParams, body: feedUpdateBody } },
+    async (request) => {
+      assertAdmin(request);
+      const { feedId } = request.params as { feedId: number };
+      const body = request.body as { name?: string; showName?: string | null; enabled?: boolean };
+      const payload: Record<string, unknown> = { feed_id: feedId };
+      if (body.name !== undefined) payload.name = body.name;
+      if (body.showName !== undefined) payload.show_name = body.showName ?? "";
+      if (body.enabled !== undefined) payload.enabled = body.enabled;
+      return discoverCall("feed-update", payload, request);
+    },
+  );
+  app.get(
+    "/api/discover/search",
+    { schema: { querystring: feedSearchQuery } },
+    async (request) => {
+      assertAdmin(request);
+      const query = request.query as { q: string; limit?: number };
+      return discoverCall("feed-search", { query: query.q, limit: query.limit ?? 8 }, request);
+    },
+  );
+  app.post(
+    "/api/discover/probe",
+    { schema: { body: feedProbeBody } },
+    async (request) => {
+      assertAdmin(request);
+      const body = request.body as { feedUrl: string };
+      return discoverCall("feed-probe", { feed_url: body.feedUrl }, request);
+    },
+  );
+  app.get("/api/discover/policy", async (request) => {
+    assertAdmin(request);
+    return discoverCall("policy-get", {}, request);
+  });
+  app.put(
+    "/api/discover/policy",
+    { schema: { body: policySaveBody } },
+    async (request) => {
+      assertAdmin(request);
+      return discoverCall("policy-save", { policy: request.body }, request);
+    },
+  );
   app.get(
     "/api/usage",
     { schema: { querystring: usageQuery } },

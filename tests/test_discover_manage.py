@@ -1,0 +1,157 @@
+"""发现层管理服务测试；网络请求均使用 httpx.MockTransport，零真实外网调用。
+
+模拟场景：
+- RSS 源新增、编辑名称、停用与重新启用，重复 feed_url 报 conflict
+- Apple Podcasts 搜索结果解析与 feedUrl 去重
+- RSS 链接探测解析标题、条目数与音频样本，以及 localhost / 内网 IP 的 SSRF 拦截
+- 发现策略 fallback 读取、合法策略原子落盘与提示词预览、非法策略校验拒绝
+- 非管理员角色经 dispatch 调用被 forbidden 拦截
+"""
+from __future__ import annotations
+
+import json
+
+import httpx
+import pytest
+
+from discover import manage, policy
+from state import db
+
+SAMPLE_RSS = b"""<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel>
+  <title>Sky Sports Premier League</title>
+  <description>Premier League analysis</description>
+  <item>
+    <title>Chelsea Midfield Breakdown</title>
+    <guid>ep-1</guid>
+    <pubDate>Mon, 01 Dec 2026 10:00:00 GMT</pubDate>
+    <enclosure url="https://cdn.example/ep1.mp3" type="audio/mpeg" length="1024"/>
+  </item>
+  <item>
+    <title>Text Only Announcement</title>
+    <guid>ep-2</guid>
+  </item>
+</channel></rss>
+"""
+
+
+@pytest.fixture()
+def conn(tmp_path):
+    connection = db.connect(tmp_path / "discover_manage.db")
+    db.init_schema(connection)
+    yield connection
+    connection.close()
+
+
+def test_feed_crud_and_duplicate_conflict(conn):
+    created = manage.add_feed(
+        conn,
+        name="Sky Sports PL",
+        feed_url="https://feeds.captivate.fm/sky-sports-premierleague/",
+        show_name="Sky Sports",
+        now="2026-12-01T00:00:00+00:00",
+    )["feed"]
+    assert created["enabled"] is True
+    assert created["bootstrap_pending"] is True
+
+    with pytest.raises(manage.DiscoverManageError) as dup:
+        manage.add_feed(conn, name="Dup", feed_url="https://feeds.captivate.fm/sky-sports-premierleague/")
+    assert dup.value.code == "conflict"
+
+    updated = manage.update_feed(
+        conn, feed_id=created["id"], name="Sky Sports Premier League", enabled=False, now="2026-12-01T01:00:00+00:00"
+    )["feed"]
+    assert updated["name"] == "Sky Sports Premier League"
+    assert updated["enabled"] is False
+
+    reenabled = manage.update_feed(conn, feed_id=created["id"], enabled=True)["feed"]
+    assert reenabled["enabled"] is True
+
+    listed = manage.list_feeds(conn)
+    assert listed["count"] == 1
+    assert listed["items"][0]["candidate_count"] == 0
+
+
+def test_search_podcasts_parses_and_dedupes():
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.params["term"] == "Sky Sports"
+        return httpx.Response(
+            200,
+            json={
+                "results": [
+                    {
+                        "collectionName": "Sky Sports Premier League",
+                        "artistName": "Sky Sports",
+                        "feedUrl": "https://feeds.captivate.fm/sky-sports-premierleague/",
+                        "artworkUrl100": "https://img.example/1.jpg",
+                        "primaryGenreName": "Football",
+                        "trackCount": 420,
+                    },
+                    {
+                        "collectionName": "Duplicate Feed",
+                        "feedUrl": "https://feeds.captivate.fm/sky-sports-premierleague/",
+                    },
+                    {"collectionName": "No Feed URL"},
+                ]
+            },
+        )
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    res = manage.search_podcasts("Sky Sports", client=client)
+    assert res["count"] == 1
+    assert res["items"][0]["name"] == "Sky Sports Premier League"
+    assert res["items"][0]["track_count"] == 420
+
+
+def test_probe_feed_parses_rss_and_blocks_ssrf():
+    client = httpx.Client(transport=httpx.MockTransport(lambda _req: httpx.Response(200, content=SAMPLE_RSS)))
+    probed = manage.probe_feed("https://feeds.example.com/pl.xml", client=client)
+    assert probed["title"] == "Sky Sports Premier League"
+    assert probed["entry_count"] == 2
+    assert probed["audio_entry_count"] == 1
+    assert probed["sample_episodes"][0]["has_audio"] is True
+    assert probed["sample_episodes"][1]["has_audio"] is False
+
+    for bad_url in ("http://localhost:8787/rss", "http://127.0.0.1/feed.xml", "http://169.254.169.254/latest"):
+        with pytest.raises(manage.DiscoverManageError) as exc:
+            manage.probe_feed(bad_url)
+        assert exc.value.code == "validation_error"
+
+
+def test_policy_get_save_and_validation(tmp_path, monkeypatch):
+    target = tmp_path / "interest-policy.json"
+    monkeypatch.setenv(policy.POLICY_ENV, str(target))
+    monkeypatch.delenv(policy.DEFAULT_TOPICS_ENV, raising=False)
+
+    initial = manage.get_policy()
+    assert initial["source"] == "fallback"
+    assert "Chelsea" in initial["prompt_preview"]
+
+    payload = {
+        "version": 1,
+        "scope": "男子一线队",
+        "unknown_is_relevant": True,
+        "topics": {
+            "chelsea": {"label": "Chelsea 男子足球队", "aliases": ["切尔西", "Blues"]},
+            "man-utd": {"label": "Manchester United 男子足球队", "aliases": ["曼联"]},
+        },
+        "default_topics": ["chelsea", "man-utd"],
+        "feeds": {"1": ["chelsea"], "2": []},
+        "prefilter": {"exclude_keywords": ["rugby", "Formula 1"]},
+    }
+    saved = manage.save_policy(payload)
+    assert saved["source"] == "file"
+    assert target.exists()
+    assert "切尔西" in saved["prompt_preview"]
+    assert "曼联" in saved["prompt_preview"]
+    assert json.loads(target.read_text(encoding="utf-8"))["feeds"] == {"1": ["chelsea"], "2": []}
+
+    with pytest.raises(manage.DiscoverManageError) as bad:
+        manage.save_policy({"version": 1, "topics": {}})
+    assert bad.value.code == "validation_error"
+
+
+def test_dispatch_forbids_non_admin_user(conn):
+    with pytest.raises(manage.DiscoverManageError) as exc:
+        manage.dispatch(conn, "feeds-list", {"_user_id": 7, "_user_role": "viewer"}, now="2026-12-01T00:00:00+00:00")
+    assert exc.value.code == "forbidden"

@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import json
 import os
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
@@ -201,6 +202,40 @@ def _fallback_policy() -> Policy:
         feed_topics={},
         exclude_keywords=(),
     )
+
+
+def serialize(current: Policy) -> dict:
+    """将校验后的 Policy 转为规范版本 1 JSON dict。"""
+    return {
+        "version": 1,
+        "scope": current.scope,
+        "unknown_is_relevant": current.unknown_is_relevant,
+        "topics": {
+            key: {"label": topic.label, "aliases": list(topic.aliases)}
+            for key, topic in current.topics.items()
+        },
+        "default_topics": list(current.default_topics),
+        "feeds": {str(feed_id): list(keys) for feed_id, keys in sorted(current.feed_topics.items())},
+        "prefilter": {"exclude_keywords": list(current.exclude_keywords)},
+    }
+
+
+def save(data: dict, path: Optional[str | Path] = None) -> Policy:
+    """先完整校验再原子落盘，避免半写入导致 cron 失败关闭。"""
+    parsed = parse(data)
+    target = policy_path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    payload = (json.dumps(serialize(parsed), ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    tmp = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        with open(tmp, "wb") as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp, target)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return parsed
 
 
 def load(path: Optional[str | Path] = None) -> Policy:

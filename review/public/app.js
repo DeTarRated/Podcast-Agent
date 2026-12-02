@@ -4,6 +4,7 @@
   const root = document.getElementById("app");
   const notice = document.getElementById("notice");
   const reviewCountBadge = document.getElementById("review-count-badge");
+  const navDiscover = document.getElementById("nav-discover");
   const themeToggle = document.getElementById("theme-toggle");
   const shortcutsToggle = document.getElementById("shortcuts-toggle");
   const shortcutsModal = document.getElementById("shortcuts-modal");
@@ -77,6 +78,7 @@
 
   const libraryState = { query: "", feed: "", sort: "newest" };
   const inboxState = { query: "", filter: "all" };
+  const discoverState = { tab: "feeds", policyDirty: false };
 
   /* ---------- Preferences & Utilities ---------- */
 
@@ -2033,6 +2035,687 @@
     }
   }
 
+  /* ---------- Discover & Policy Management (#/discover) ---------- */
+
+  async function refreshUserRole() {
+    if (!navDiscover) return;
+    try {
+      const me = await api("/api/me");
+      navDiscover.hidden = !me?.is_admin;
+    } catch (_) {
+      navDiscover.hidden = true;
+    }
+  }
+
+  function buildPromptPreview(policyObj) {
+    const topics = policyObj.topics || {};
+    const defaultKeys = (policyObj.default_topics || []).filter((k) => Boolean(topics[k]));
+    if (defaultKeys.length === 0) {
+      return "当前默认关注主题为空；未单独配置覆盖的节目源将跳过分类。";
+    }
+    const described = defaultKeys.map((key) => {
+      const topic = topics[key];
+      const aliases = (topic.aliases || []).filter(Boolean);
+      return aliases.length > 0 ? `${topic.label}（别名：${aliases.join("、")}）` : topic.label;
+    }).join("、");
+    const unknownText = policyObj.unknown_is_relevant
+      ? "无法确定但有潜在男足关联时判 true，避免漏掉。"
+      : "无法确定时判 false。";
+    return (
+      `你是播客元数据分类器。只判断是否可能涉及以下对象：${described}。` +
+      `判定范围限于${policyObj.scope || "男子一线队"}，包括球员、教练、管理层、比赛、转会、伤病和战术讨论。` +
+      "与上述对象无关的其他球队、其他运动或女足内容应判 false。" +
+      `${unknownText}` +
+      '只输出 JSON object：{"relevant":true或false,"reason":"简短原因"}。'
+    );
+  }
+
+  function slugifyTopicKey(label, existingTopics) {
+    const ascii = String(label || "")
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 24);
+    let base = ascii || `topic-${Object.keys(existingTopics).length + 1}`;
+    let candidate = base;
+    let suffix = 2;
+    while (existingTopics[candidate]) {
+      candidate = `${base}-${suffix}`;
+      suffix += 1;
+    }
+    return candidate;
+  }
+
+  async function renderDiscover() {
+    if (playerCleanup) playerCleanup();
+    playerCleanup = null;
+    currentDetail = null;
+    currentLibraryDetail = null;
+    editing = null;
+    discoverState.policyDirty = false;
+    updateActiveNav("discover");
+    setPageTitle("订阅与发现");
+    renderLoading("正在加载订阅源与发现策略…");
+
+    try {
+      const [feedsRes, policyRes] = await Promise.all([
+        api("/api/discover/feeds"),
+        api("/api/discover/policy"),
+      ]);
+      const feeds = feedsRes.items || [];
+      let savedPolicy = JSON.parse(JSON.stringify(policyRes.policy));
+      let draftPolicy = JSON.parse(JSON.stringify(policyRes.policy));
+      const limits = policyRes.limits || { max_topics: 12, max_aliases: 8, max_keywords: 40 };
+
+      const enabledCount = feeds.filter((f) => f.enabled).length;
+      const hero = element("section", { className: "page-hero" });
+      const heroCopy = element("div", {});
+      heroCopy.append(
+        element("span", { className: "hero-kicker" }, "Discovery & Policy · 管理员配置"),
+        element("h1", {}, "订阅与发现"),
+        element("p", { className: "hero-subtitle" }, "管理 RSS 节目源与 15 分钟轮询时的关注主题、别名及预过滤排除词；保存后下轮 cron 自动生效。"),
+      );
+      const stats = element("div", { className: "hero-stats" });
+      const s1 = element("span", { className: "stat-pill" });
+      s1.append(element("strong", {}, `${enabledCount}/${feeds.length}`), element("span", {}, "启用订阅源"));
+      const s2 = element("span", { className: "stat-pill" });
+      s2.append(element("strong", {}, String(Object.keys(savedPolicy.topics || {}).length)), element("span", {}, "关注主题"));
+      const s3 = element("span", { className: "stat-pill" });
+      s3.append(element("strong", {}, String((savedPolicy.prefilter?.exclude_keywords || []).length)), element("span", {}, "排除词"));
+      stats.append(s1, s2, s3);
+      hero.append(heroCopy, stats);
+
+      const tabBar = element("div", { className: "discover-tabs", attributes: { role: "tablist" } });
+      const tabFeeds = element("button", {
+        className: `discover-tab${discoverState.tab === "feeds" ? " active" : ""}`,
+        attributes: { type: "button", role: "tab" },
+      }, `RSS 节目源 (${feeds.length})`);
+      const tabPolicy = element("button", {
+        className: `discover-tab${discoverState.tab === "policy" ? " active" : ""}`,
+        attributes: { type: "button", role: "tab" },
+      }, "关注主题与发现策略");
+      tabBar.append(tabFeeds, tabPolicy);
+
+      const contentHost = element("div", {});
+
+      function switchTab(next) {
+        if (discoverState.policyDirty && next !== discoverState.tab && !window.confirm("发现策略有未保存改动，切换标签页会保留暂存但请记得保存。是否切换？")) {
+          return;
+        }
+        discoverState.tab = next;
+        tabFeeds.classList.toggle("active", next === "feeds");
+        tabPolicy.classList.toggle("active", next === "policy");
+        if (next === "feeds") mountFeedsTab();
+        else mountPolicyTab();
+      }
+      tabFeeds.addEventListener("click", () => switchTab("feeds"));
+      tabPolicy.addEventListener("click", () => switchTab("policy"));
+
+      /* ---- Tab A: RSS Feeds Management ---- */
+      function mountFeedsTab() {
+        const topGrid = element("div", { className: "discover-grid" });
+
+        // Left: Apple Podcasts Lookup
+        const searchPanel = element("section", { className: "panel" });
+        searchPanel.append(
+          element("h2", {}, "搜索播客 RSS 链接"),
+          element("p", { className: "muted", attributes: { style: "margin:4px 0 0;font-size:13px;" } }, "通过 Apple Podcasts 检索节目并一键填入右侧表单。"),
+        );
+        const searchForm = element("form", { className: "form-stack" });
+        const searchRow = element("div", { className: "form-inline" });
+        const searchInput = element("input", {
+          attributes: { type: "search", placeholder: "输入播客名，如 Sky Sports / Gary Neville" },
+        });
+        const searchBtn = element("button", { className: "secondary", attributes: { type: "submit" } }, "搜索");
+        searchRow.append(searchInput, searchBtn);
+        searchForm.append(searchRow);
+        const resultsWrap = element("div", { className: "podcast-results" });
+        searchPanel.append(searchForm, resultsWrap);
+
+        // Right: Add RSS Feed + Probe
+        const addPanel = element("section", { className: "panel" });
+        addPanel.append(
+          element("h2", {}, "新增 RSS 订阅"),
+          element("p", { className: "muted", attributes: { style: "margin:4px 0 0;font-size:13px;" } }, "默认仅建立历史基线，不会一次性拉取全部存量旧节目。"),
+        );
+        const addForm = element("form", { className: "form-stack" });
+        const nameInput = element("input", { attributes: { type: "text", placeholder: "节目源名称（如 Sky Sports Premier League）", maxlength: "120", required: "" } });
+        const urlInput = element("input", { attributes: { type: "text", placeholder: "RSS 链接（https://...）", maxlength: "1000", required: "" } });
+        const showInput = element("input", { attributes: { type: "text", placeholder: "所属节目 / 备注（选填）", maxlength: "120" } });
+        const baselineLabel = element("label", { className: "toggle-switch" });
+        const processExistingBox = element("input", { attributes: { type: "checkbox" } });
+        baselineLabel.append(processExistingBox, element("span", {}, "首轮轮询即处理存量节目（不勾选则仅监听此后新节目）"));
+
+        const probeHost = element("div", {});
+        const addActions = element("div", { className: "actions" });
+        const probeBtn = actionButton("测试链接", "secondary", async () => {
+          const url = urlInput.value.trim();
+          if (!url) {
+            showNotice("请先输入 RSS 链接再测试。", "warning");
+            urlInput.focus();
+            return;
+          }
+          probeHost.replaceChildren(element("p", { className: "muted" }, "正在探测 RSS 链接…"));
+          try {
+            const info = await api("/api/discover/probe", { method: "POST", body: { feedUrl: url } });
+            if (!nameInput.value.trim() && info.title) nameInput.value = info.title;
+            const box = element("div", { className: "probe-box" });
+            box.append(
+              element("strong", {}, `解析成功：${info.title}`),
+              element("div", { className: "muted" }, `共 ${info.entry_count} 条记录，其中 ${info.audio_entry_count} 条含音频直链`),
+            );
+            if (info.sample_episodes?.length) {
+              const ul = element("ul", {});
+              for (const ep of info.sample_episodes) {
+                ul.append(element("li", {}, `${ep.title}${ep.has_audio ? "" : "（无音频）"}`));
+              }
+              box.append(ul);
+            }
+            probeHost.replaceChildren(box);
+          } catch (error) {
+            probeHost.replaceChildren();
+            handleError(error);
+          }
+        });
+        const submitAddBtn = element("button", { className: "primary", attributes: { type: "submit" } }, "添加订阅");
+        addActions.append(probeBtn, submitAddBtn);
+        addForm.append(nameInput, urlInput, showInput, baselineLabel, addActions, probeHost);
+        addPanel.append(addForm);
+
+        searchForm.addEventListener("submit", async (event) => {
+          event.preventDefault();
+          const q = searchInput.value.trim();
+          if (!q) return;
+          searchBtn.disabled = true;
+          resultsWrap.replaceChildren(element("p", { className: "muted" }, "正在检索 Apple Podcasts…"));
+          try {
+            const found = await api(`/api/discover/search?q=${encodeURIComponent(q)}`);
+            resultsWrap.replaceChildren();
+            if (!found.items?.length) {
+              resultsWrap.append(element("p", { className: "muted" }, "未找到带 RSS 链接的匹配播客，可尝试英文原名。"));
+            }
+            for (const item of found.items || []) {
+              const row = element("div", { className: "podcast-hit" });
+              if (item.artwork_url) {
+                row.append(element("img", { attributes: { src: item.artwork_url, alt: "" } }));
+              }
+              const info = element("div", { className: "podcast-hit-info" });
+              info.append(
+                element("strong", {}, item.name),
+                element("span", {}, `${item.artist || "未知作者"}${item.track_count ? ` · ${item.track_count} 期` : ""}`),
+              );
+              const pick = element("button", { className: "secondary", attributes: { type: "button" } }, "选用");
+              pick.addEventListener("click", () => {
+                nameInput.value = item.name;
+                urlInput.value = item.feed_url;
+                showInput.value = item.artist || "";
+                probeHost.replaceChildren();
+                showNotice(`已填入「${item.name}」，可先点「测试链接」或直接添加。`, "success");
+                addPanel.scrollIntoView({ behavior: "smooth", block: "nearest" });
+              });
+              row.append(info, pick);
+              resultsWrap.append(row);
+            }
+          } catch (error) {
+            resultsWrap.replaceChildren();
+            handleError(error);
+          } finally {
+            searchBtn.disabled = false;
+          }
+        });
+
+        addForm.addEventListener("submit", async (event) => {
+          event.preventDefault();
+          submitAddBtn.disabled = true;
+          try {
+            await api("/api/discover/feeds", {
+              method: "POST",
+              body: {
+                name: nameInput.value.trim(),
+                feedUrl: urlInput.value.trim(),
+                showName: showInput.value.trim() || null,
+                processExisting: processExistingBox.checked,
+              },
+            });
+            showNotice("已新增 RSS 订阅源，下一轮 15 分钟 cron 将自动开始轮询。", "success");
+            await renderDiscover();
+          } catch (error) {
+            handleError(error);
+          } finally {
+            submitAddBtn.disabled = false;
+          }
+        });
+
+        topGrid.append(searchPanel, addPanel);
+
+        // Bottom: Existing Feeds List
+        const listSection = element("section", {});
+        listSection.append(element("h2", { attributes: { style: "margin-bottom:12px;" } }, `已配置节目源 (${feeds.length})`));
+        const feedList = element("div", { className: "feed-list" });
+        if (feeds.length === 0) {
+          feedList.append(element("div", { className: "empty" }, "尚未配置任何 RSS 订阅源。"));
+        }
+
+        for (const feed of feeds) {
+          const card = element("article", { className: `feed-row${feed.enabled ? "" : " is-disabled"}` });
+          const top = element("div", { className: "feed-row-top" });
+          const main = element("div", { className: "feed-row-main" });
+          const copy = element("div", { attributes: { style: "min-width:0;flex:1;" } });
+          const titleLine = element("div", { className: "badges" });
+          titleLine.append(
+            element("strong", { attributes: { style: "font-family:var(--font-serif);font-size:17px;" } }, feed.name),
+            element("span", { className: feed.enabled ? "badge" : "badge neutral" }, feed.enabled ? "已启用" : "已停用"),
+            element("span", { className: "badge mono neutral" }, `ID ${feed.id}`),
+          );
+          if (feed.bootstrap_pending) {
+            titleLine.append(element("span", { className: "badge gold" }, "等待首轮基线"));
+          }
+          const subMeta = element("div", { className: "muted", attributes: { style: "font-size:12.5px;margin-top:4px;" } },
+            `最近轮询：${feed.last_checked_at ? formatDate(feed.last_checked_at) : "尚未轮询"} · 候选 ${feed.candidate_count || 0} / 入队 ${feed.enqueued_count || 0}${feed.show_name ? ` · 所属：${feed.show_name}` : ""}`);
+          copy.append(titleLine, element("div", { className: "feed-url-line" }, feed.feed_url), subMeta);
+          main.append(createFeedEmblem(feed.name || feed.feed_url), copy);
+
+          const actions = element("div", { className: "actions" });
+          const editHost = element("div", {});
+          const editBtn = element("button", { className: "secondary", attributes: { type: "button" } }, "编辑");
+          editBtn.addEventListener("click", () => {
+            if (editHost.childElementCount > 0) {
+              editHost.replaceChildren();
+              return;
+            }
+            const form = element("form", { className: "form-inline", attributes: { style: "margin-top:4px;flex-wrap:wrap;" } });
+            const eName = element("input", { attributes: { type: "text", value: feed.name, placeholder: "名称", maxlength: "120", required: "" } });
+            const eShow = element("input", { attributes: { type: "text", value: feed.show_name || "", placeholder: "所属节目（选填）", maxlength: "120" } });
+            const eSave = element("button", { className: "primary", attributes: { type: "submit" } }, "保存");
+            const eCancel = element("button", { className: "secondary", attributes: { type: "button" } }, "取消");
+            eCancel.addEventListener("click", () => editHost.replaceChildren());
+            form.addEventListener("submit", async (ev) => {
+              ev.preventDefault();
+              eSave.disabled = true;
+              try {
+                await api(`/api/discover/feeds/${feed.id}`, {
+                  method: "PATCH",
+                  body: { name: eName.value.trim(), showName: eShow.value.trim() },
+                });
+                showNotice("节目源信息已更新。", "success");
+                await renderDiscover();
+              } catch (err) {
+                handleError(err);
+              } finally {
+                eSave.disabled = false;
+              }
+            });
+            form.append(eName, eShow, eSave, eCancel);
+            editHost.replaceChildren(form);
+          });
+
+          const toggleBtn = actionButton(feed.enabled ? "停用" : "启用", feed.enabled ? "secondary" : "primary", async () => {
+            await api(`/api/discover/feeds/${feed.id}`, {
+              method: "PATCH",
+              body: { enabled: !feed.enabled },
+            });
+            showNotice(feed.enabled ? `已停用「${feed.name}」（不影响已在处理的期数）。` : `已重新启用「${feed.name}」。`, "success");
+            await renderDiscover();
+          });
+          actions.append(editBtn, toggleBtn);
+          top.append(main, actions);
+          card.append(top);
+          if (feed.last_error) {
+            card.append(element("div", { className: "feed-error-line" }, `最近轮询报错：${feed.last_error}`));
+          }
+          card.append(editHost);
+          feedList.append(card);
+        }
+
+        listSection.append(feedList);
+        contentHost.replaceChildren(topGrid, listSection);
+      }
+
+      /* ---- Tab B: Interest Policy Visual Editor ---- */
+      function mountPolicyTab() {
+        const container = element("div", {});
+        const promptPreviewEl = element("div", { className: "prompt-preview" });
+        const saveBar = element("div", { className: "policy-save-bar" });
+        const saveStatusEl = element("span", { className: "muted" });
+
+        function markDirty(dirty = true) {
+          discoverState.policyDirty = dirty;
+          saveBar.classList.toggle("is-dirty", dirty);
+          saveStatusEl.textContent = dirty
+            ? "有未保存的发现策略改动（保存后下一轮 15 分钟 cron 自动生效）"
+            : `当前策略来源：${policyRes.source === "file" ? policyRes.path : "默认环境变量回退（保存后将落盘为正式策略文件）"}`;
+          promptPreviewEl.textContent = buildPromptPreview(draftPolicy);
+        }
+
+        function redrawPolicySections() {
+          // 1. Scope & fallback behavior
+          const basePanel = element("section", { className: "panel" });
+          basePanel.append(element("h2", {}, "基础判定范围"));
+          const baseStack = element("div", { className: "form-stack" });
+          const scopeWrap = element("div", { className: "field-group" });
+          scopeWrap.append(element("label", {}, "判定范围（scope，1–40 字）"));
+          const scopeInput = element("input", {
+            attributes: { type: "text", maxlength: "40", value: draftPolicy.scope || "男子一线队" },
+          });
+          scopeInput.addEventListener("input", () => {
+            draftPolicy.scope = scopeInput.value;
+            markDirty(true);
+          });
+          scopeWrap.append(scopeInput);
+
+          const unknownLabel = element("label", { className: "toggle-switch" });
+          const unknownBox = element("input", { attributes: { type: "checkbox" } });
+          unknownBox.checked = Boolean(draftPolicy.unknown_is_relevant);
+          unknownBox.addEventListener("change", () => {
+            draftPolicy.unknown_is_relevant = unknownBox.checked;
+            markDirty(true);
+          });
+          unknownLabel.append(unknownBox, element("span", {}, "标题与简介无法确定是否相关时优先收录（避免漏掉男足讨论）"));
+          baseStack.append(scopeWrap, unknownLabel);
+          basePanel.append(baseStack);
+
+          // 2. Topics & Aliases
+          const topicKeys = Object.keys(draftPolicy.topics || {});
+          const topicsPanel = element("section", { className: "panel" });
+          topicsPanel.append(
+            element("h2", {}, `关注主题与别名 (${topicKeys.length} / ${limits.max_topics})`),
+            element("p", { className: "muted", attributes: { style: "margin:4px 0 0;font-size:13px;" } }, "配置 cron 分类器重点关注的球队、赛事或人物，并补充中英文别名减少漏判。"),
+          );
+
+          const topicGrid = element("div", { className: "topic-grid" });
+          for (const key of topicKeys) {
+            const topic = draftPolicy.topics[key];
+            const card = element("div", { className: "topic-card" });
+            const head = element("div", { className: "topic-card-head" });
+            head.append(element("span", { className: "badge mono neutral" }, key));
+
+            const defaultToggle = element("label", { className: "toggle-switch" });
+            const defBox = element("input", { attributes: { type: "checkbox" } });
+            defBox.checked = (draftPolicy.default_topics || []).includes(key);
+            defBox.addEventListener("change", () => {
+              const list = new Set(draftPolicy.default_topics || []);
+              if (defBox.checked) list.add(key);
+              else list.delete(key);
+              draftPolicy.default_topics = Array.from(list);
+              markDirty(true);
+            });
+            defaultToggle.append(defBox, element("span", {}, "默认启用"));
+
+            const delBtn = element("button", { className: "ghost-btn", attributes: { type: "button" } }, "删除");
+            delBtn.disabled = topicKeys.length <= 1;
+            delBtn.title = topicKeys.length <= 1 ? "至少保留一个关注主题" : "删除该主题";
+            delBtn.addEventListener("click", () => {
+              delete draftPolicy.topics[key];
+              draftPolicy.default_topics = (draftPolicy.default_topics || []).filter((k) => k !== key);
+              for (const [fid, arr] of Object.entries(draftPolicy.feeds || {})) {
+                draftPolicy.feeds[fid] = arr.filter((k) => k !== key);
+              }
+              markDirty(true);
+              redrawPolicySections();
+            });
+
+            const rightHead = element("div", { className: "actions" });
+            rightHead.append(defaultToggle, delBtn);
+            head.append(rightHead);
+
+            const labelInput = element("input", {
+              attributes: { type: "text", value: topic.label || "", maxlength: "40", placeholder: "主题展示名（如 Chelsea 男子足球队）" },
+            });
+            labelInput.addEventListener("input", () => {
+              topic.label = labelInput.value;
+              markDirty(true);
+            });
+
+            const aliasCloud = element("div", { className: "tag-cloud" });
+            for (const alias of topic.aliases || []) {
+              const chip = element("span", { className: "tag-chip" });
+              chip.append(element("span", {}, alias));
+              const rm = element("button", { attributes: { type: "button", "aria-label": `删除别名 ${alias}` } }, "×");
+              rm.addEventListener("click", () => {
+                topic.aliases = (topic.aliases || []).filter((a) => a !== alias);
+                markDirty(true);
+                redrawPolicySections();
+              });
+              chip.append(rm);
+              aliasCloud.append(chip);
+            }
+
+            const aliasRow = element("div", { className: "form-inline" });
+            const aliasInput = element("input", {
+              attributes: { type: "text", maxlength: "40", placeholder: `添加别名（最多 ${limits.max_aliases} 个）` },
+            });
+            const addAlias = () => {
+              const parts = aliasInput.value.split(/[,，]/).map((s) => s.trim()).filter(Boolean);
+              if (!parts.length) return;
+              const merged = Array.from(new Set([...(topic.aliases || []), ...parts])).slice(0, limits.max_aliases);
+              topic.aliases = merged;
+              aliasInput.value = "";
+              markDirty(true);
+              redrawPolicySections();
+            };
+            aliasInput.addEventListener("keydown", (ev) => {
+              if (ev.key === "Enter") {
+                ev.preventDefault();
+                addAlias();
+              }
+            });
+            const aliasBtn = element("button", { className: "secondary", attributes: { type: "button" } }, "添加别名");
+            aliasBtn.addEventListener("click", addAlias);
+            aliasRow.append(aliasInput, aliasBtn);
+
+            card.append(head, labelInput, aliasCloud, aliasRow);
+            topicGrid.append(card);
+          }
+
+          const addTopicForm = element("form", { className: "form-inline", attributes: { style: "margin-top:16px;flex-wrap:wrap;" } });
+          const newTopicLabel = element("input", { attributes: { type: "text", maxlength: "40", placeholder: "新关注主题名称（如 Arsenal 男子足球队）" } });
+          const newTopicKey = element("input", { attributes: { type: "text", maxlength: "30", placeholder: "英文标识 key（可留空自动生成）" } });
+          const newTopicAliases = element("input", { attributes: { type: "text", placeholder: "别名，逗号分隔（如 阿森纳, Gunners）" } });
+          const newTopicBtn = element("button", { className: "secondary", attributes: { type: "submit" } }, "+ 新增主题");
+          newTopicBtn.disabled = topicKeys.length >= limits.max_topics;
+          addTopicForm.addEventListener("submit", (ev) => {
+            ev.preventDefault();
+            const label = newTopicLabel.value.trim();
+            if (!label) {
+              showNotice("请输入新主题名称。", "warning");
+              return;
+            }
+            if (Object.keys(draftPolicy.topics).length >= limits.max_topics) {
+              showNotice(`最多支持 ${limits.max_topics} 个关注主题。`, "warning");
+              return;
+            }
+            const rawKey = newTopicKey.value.trim();
+            const key = rawKey && !draftPolicy.topics[rawKey] ? rawKey : slugifyTopicKey(label, draftPolicy.topics);
+            const aliases = newTopicAliases.value.split(/[,，]/).map((s) => s.trim()).filter(Boolean).slice(0, limits.max_aliases);
+            draftPolicy.topics[key] = { label, aliases };
+            draftPolicy.default_topics = Array.from(new Set([...(draftPolicy.default_topics || []), key]));
+            markDirty(true);
+            redrawPolicySections();
+          });
+          addTopicForm.append(newTopicLabel, newTopicKey, newTopicAliases, newTopicBtn);
+          topicsPanel.append(topicGrid, addTopicForm);
+
+          // 3. Per-Feed Overrides
+          const feedsPanel = element("section", { className: "panel" });
+          feedsPanel.append(
+            element("h2", {}, "按节目源单独配置关注主题"),
+            element("p", { className: "muted", attributes: { style: "margin:4px 0 0;font-size:13px;" } }, "未单独配置的订阅源自动跟随「默认启用」的主题；设为「跳过分类」则该源不做分类入队。"),
+          );
+          const overrideList = element("div", { className: "feed-override-list" });
+          if (feeds.length === 0) {
+            overrideList.append(element("p", { className: "muted" }, "暂无已配置的 RSS 节目源。"));
+          }
+          for (const feed of feeds) {
+            const fid = String(feed.id);
+            const hasOverride = Object.prototype.hasOwnProperty.call(draftPolicy.feeds || {}, fid);
+            const assigned = hasOverride ? draftPolicy.feeds[fid] : null;
+            const mode = !hasOverride ? "default" : assigned.length === 0 ? "skip" : "custom";
+
+            const row = element("div", { className: "feed-override-row" });
+            const head = element("div", { className: "feed-override-head" });
+            const title = element("div", {});
+            title.append(
+              element("strong", {}, `${feed.name} `),
+              element("span", { className: "muted", attributes: { style: "font-size:12px;" } }, `(ID ${feed.id}${feed.enabled ? "" : " · 已停用"})`),
+            );
+            const modeSelect = element("select", { attributes: { "aria-label": `${feed.name} 策略模式` } });
+            for (const [val, text] of [
+              ["default", "跟随默认主题"],
+              ["custom", "自定义关注主题"],
+              ["skip", "跳过分类（暂不收录）"],
+            ]) {
+              const opt = element("option", { attributes: { value: val } }, text);
+              opt.selected = mode === val;
+              modeSelect.append(opt);
+            }
+            modeSelect.addEventListener("change", () => {
+              draftPolicy.feeds = draftPolicy.feeds || {};
+              if (modeSelect.value === "default") {
+                delete draftPolicy.feeds[fid];
+              } else if (modeSelect.value === "skip") {
+                draftPolicy.feeds[fid] = [];
+              } else {
+                const fallbackKeys = (draftPolicy.default_topics || []).length
+                  ? [...draftPolicy.default_topics]
+                  : topicKeys.slice(0, 1);
+                draftPolicy.feeds[fid] = fallbackKeys;
+              }
+              markDirty(true);
+              redrawPolicySections();
+            });
+            head.append(title, modeSelect);
+            row.append(head);
+
+            if (mode === "custom") {
+              const checks = element("div", { className: "topic-checks" });
+              for (const tKey of topicKeys) {
+                const lbl = element("label", { className: "toggle-switch" });
+                const cb = element("input", { attributes: { type: "checkbox" } });
+                cb.checked = (draftPolicy.feeds[fid] || []).includes(tKey);
+                cb.addEventListener("change", () => {
+                  const set = new Set(draftPolicy.feeds[fid] || []);
+                  if (cb.checked) set.add(tKey);
+                  else set.delete(tKey);
+                  draftPolicy.feeds[fid] = Array.from(set);
+                  markDirty(true);
+                });
+                lbl.append(cb, element("span", {}, draftPolicy.topics[tKey].label || tKey));
+                checks.append(lbl);
+              }
+              row.append(checks);
+            }
+            overrideList.append(row);
+          }
+          feedsPanel.append(overrideList);
+
+          // 4. Prefilter Exclude Keywords
+          const excludes = draftPolicy.prefilter?.exclude_keywords || [];
+          const excludePanel = element("section", { className: "panel" });
+          excludePanel.append(
+            element("h2", {}, `预过滤排除关键词 (${excludes.length} / ${limits.max_keywords})`),
+            element("p", { className: "muted", attributes: { style: "margin:4px 0 12px;font-size:13px;" } }, "标题或简介命中任意排除词（不区分大小写）即直接跳过，零模型调用。"),
+          );
+          const kwCloud = element("div", { className: "tag-cloud", attributes: { style: "margin-bottom:12px;" } });
+          if (excludes.length === 0) {
+            kwCloud.append(element("span", { className: "muted", attributes: { style: "font-size:13px;" } }, "当前未设置排除词"));
+          }
+          for (const kw of excludes) {
+            const chip = element("span", { className: "tag-chip" });
+            chip.append(element("span", {}, kw));
+            const rm = element("button", { attributes: { type: "button", "aria-label": `移除排除词 ${kw}` } }, "×");
+            rm.addEventListener("click", () => {
+              draftPolicy.prefilter = {
+                exclude_keywords: (draftPolicy.prefilter?.exclude_keywords || []).filter((k) => k !== kw),
+              };
+              markDirty(true);
+              redrawPolicySections();
+            });
+            chip.append(rm);
+            kwCloud.append(chip);
+          }
+          const kwRow = element("div", { className: "form-inline" });
+          const kwInput = element("input", { attributes: { type: "text", placeholder: "输入排除词，支持逗号批量添加（如 rugby, cricket, Formula 1）" } });
+          const addKeywords = () => {
+            const added = kwInput.value.split(/[,，]/).map((s) => s.trim()).filter(Boolean);
+            if (!added.length) return;
+            const merged = Array.from(new Set([...(draftPolicy.prefilter?.exclude_keywords || []), ...added])).slice(0, limits.max_keywords);
+            draftPolicy.prefilter = { exclude_keywords: merged };
+            kwInput.value = "";
+            markDirty(true);
+            redrawPolicySections();
+          };
+          kwInput.addEventListener("keydown", (ev) => {
+            if (ev.key === "Enter") {
+              ev.preventDefault();
+              addKeywords();
+            }
+          });
+          const kwBtn = element("button", { className: "secondary", attributes: { type: "button" } }, "添加排除词");
+          kwBtn.addEventListener("click", addKeywords);
+          kwRow.append(kwInput, kwBtn);
+          excludePanel.append(kwCloud, kwRow);
+
+          // 5. Live Prompt Preview
+          const previewPanel = element("section", { className: "panel" });
+          previewPanel.append(
+            element("h2", {}, "分类提示词实时预览（默认主题）"),
+            element("p", { className: "muted", attributes: { style: "margin:4px 0 0;font-size:13px;" } }, "下方展示下一轮 cron 轮询时实际发给分类模型的判定指令。"),
+            promptPreviewEl,
+          );
+
+          container.replaceChildren(basePanel, topicsPanel, feedsPanel, excludePanel, previewPanel, saveBar);
+          promptPreviewEl.textContent = buildPromptPreview(draftPolicy);
+        }
+
+        const saveActions = element("div", { className: "actions" });
+        const resetBtn = element("button", { className: "secondary", attributes: { type: "button" } }, "还原上次保存");
+        resetBtn.addEventListener("click", () => {
+          draftPolicy = JSON.parse(JSON.stringify(savedPolicy));
+          markDirty(false);
+          redrawPolicySections();
+        });
+        const saveBtn = actionButton("保存发现策略", "primary", async () => {
+          const payload = {
+            version: 1,
+            scope: (draftPolicy.scope || "").trim(),
+            unknown_is_relevant: Boolean(draftPolicy.unknown_is_relevant),
+            topics: draftPolicy.topics || {},
+            default_topics: draftPolicy.default_topics || [],
+            feeds: draftPolicy.feeds || {},
+            prefilter: { exclude_keywords: draftPolicy.prefilter?.exclude_keywords || [] },
+          };
+          const updated = await api("/api/discover/policy", { method: "PUT", body: payload });
+          savedPolicy = JSON.parse(JSON.stringify(updated.policy));
+          draftPolicy = JSON.parse(JSON.stringify(updated.policy));
+          policyRes.source = updated.source;
+          policyRes.path = updated.path;
+          markDirty(false);
+          promptPreviewEl.textContent = updated.prompt_preview;
+          showNotice("发现策略已校验并保存，下一轮 15 分钟 cron 自动生效。", "success");
+          redrawPolicySections();
+        });
+        saveActions.append(resetBtn, saveBtn);
+        saveBar.replaceChildren(saveStatusEl, saveActions);
+
+        markDirty(discoverState.policyDirty);
+        redrawPolicySections();
+        contentHost.replaceChildren(container);
+      }
+
+      if (discoverState.tab === "policy") mountPolicyTab();
+      else mountFeedsTab();
+
+      root.replaceChildren(hero, tabBar, contentHost);
+    } catch (error) {
+      if (error.status === 403 || error.code === "forbidden") {
+        root.replaceChildren(element("div", { className: "empty" }, "订阅与发现配置仅管理员可访问。"));
+        return;
+      }
+      handleError(error);
+      root.replaceChildren(element("div", { className: "empty" }, "订阅与发现配置加载失败。"));
+    }
+  }
+
   /* ---------- Hash Router ---------- */
 
   function parseHash() {
@@ -2056,6 +2739,8 @@
       loadLibraryEpisode(Number(libraryMatch[1]), seekSeconds);
     } else if (path === "#/library") {
       renderLibrary();
+    } else if (path === "#/discover") {
+      renderDiscover();
     } else if (path === "#/usage") {
       loadUsage();
     } else if (path === "#/review") {
@@ -2067,12 +2752,13 @@
 
   window.addEventListener("hashchange", route);
   window.addEventListener("beforeunload", (event) => {
-    if (editing?.dirty) {
+    if (editing?.dirty || discoverState.policyDirty) {
       event.preventDefault();
       event.returnValue = "";
     }
   });
 
+  refreshUserRole();
   refreshReviewBadge();
   route();
 })();
