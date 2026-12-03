@@ -72,6 +72,48 @@ def test_feed_crud_and_duplicate_conflict(conn):
     assert listed["items"][0]["candidate_count"] == 0
 
 
+def test_delete_feed_cleans_candidates_and_policy_but_preserves_episodes(conn, tmp_path, monkeypatch):
+    target = tmp_path / "interest-policy.json"
+    monkeypatch.setenv(policy.POLICY_ENV, str(target))
+    created = manage.add_feed(
+        conn, name="Temp Feed", feed_url="https://feeds.example.com/temp.xml", now="2026-12-01T00:00:00+00:00"
+    )["feed"]
+    fid = created["id"]
+    with conn:
+        ep_id = conn.execute(
+            "INSERT INTO episode (guid, feed, title, status) VALUES ('g-1', ?, 'Saved Ep', 'delivered')",
+            (created["feed_url"],),
+        ).lastrowid
+        conn.execute(
+            "INSERT INTO discovery_candidate (feed_id, guid, title, status, episode_id) VALUES (?, 'g-1', 'Saved Ep', 'enqueued', ?)",
+            (fid, ep_id),
+        )
+    manage.save_policy(
+        {
+            "version": 1,
+            "scope": "男子一线队",
+            "unknown_is_relevant": True,
+            "topics": {"chelsea": {"label": "Chelsea", "aliases": ["切尔西"]}},
+            "default_topics": ["chelsea"],
+            "feeds": {str(fid): ["chelsea"]},
+            "prefilter": {"exclude_keywords": []},
+        }
+    )
+
+    removed = manage.delete_feed(conn, feed_id=fid)
+    assert removed["feed_id"] == fid
+    assert removed["deleted_candidates"] == 1
+    assert manage.list_feeds(conn)["count"] == 0
+    # 已存在的 Episode 完整保留
+    assert conn.execute("SELECT COUNT(*) FROM episode WHERE id = ?", (ep_id,)).fetchone()[0] == 1
+    # 策略中已同步清理失效 feed_id 覆盖
+    assert str(fid) not in json.loads(target.read_text(encoding="utf-8"))["feeds"]
+
+    with pytest.raises(manage.DiscoverManageError) as missing:
+        manage.delete_feed(conn, feed_id=fid)
+    assert missing.value.code == "not_found"
+
+
 def test_search_podcasts_parses_and_dedupes():
     def handler(request: httpx.Request) -> httpx.Response:
         assert request.url.params["term"] == "Sky Sports"

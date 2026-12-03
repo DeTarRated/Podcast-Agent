@@ -29,7 +29,7 @@ REVIEW_COMMANDS = {
 }
 DELIVERY_COMMANDS = {"publish-approved", "mark-highlights-failed", "library", "detail"}
 DISCOVER_COMMANDS = {
-    "feeds-list", "feed-add", "feed-update", "feed-search", "feed-probe",
+    "feeds-list", "feed-add", "feed-update", "feed-delete", "feed-search", "feed-probe",
     "policy-get", "policy-save",
 }
 

@@ -110,6 +110,24 @@ def update(
     return get(conn, feed_id)
 
 
+def delete(conn: sqlite3.Connection, feed_id: int) -> dict:
+    """删除 feed 及其发现候选去重记录；不触碰已创建的 Episode 与交付记录。"""
+    existing = get(conn, feed_id)
+    if existing is None:
+        raise ValueError(f"feed 不存在: {feed_id}")
+    with conn:
+        deleted_candidates = conn.execute(
+            "DELETE FROM discovery_candidate WHERE feed_id = ?",
+            (feed_id,),
+        ).rowcount
+        conn.execute("DELETE FROM feed WHERE id = ?", (feed_id,))
+    return {
+        "feed_id": int(feed_id),
+        "name": existing["name"],
+        "deleted_candidates": int(deleted_candidates or 0),
+    }
+
+
 def record_success(
     conn: sqlite3.Connection,
     feed_id: int,

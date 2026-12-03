@@ -166,6 +166,24 @@ def update_feed(
     return {"feed": item}
 
 
+def delete_feed(conn: sqlite3.Connection, *, feed_id: int) -> dict:
+    try:
+        removed = feed_state.delete(conn, feed_id)
+    except ValueError as exc:
+        raise DiscoverManageError("not_found", str(exc)) from exc
+    target = policy_mod.policy_path()
+    if target.exists():
+        try:
+            current = policy_mod.load(target)
+            serialized = policy_mod.serialize(current)
+            if str(feed_id) in serialized["feeds"]:
+                serialized["feeds"].pop(str(feed_id), None)
+                policy_mod.save(serialized, target)
+        except (policy_mod.PolicyError, OSError):
+            pass
+    return removed
+
+
 def search_podcasts(query: str, *, limit: int = 8, client: Optional[httpx.Client] = None) -> dict:
     term = (query or "").strip()
     if not term or len(term) > 120:
@@ -334,6 +352,8 @@ def dispatch(conn: sqlite3.Connection, command: str, payload: dict, *, now: str)
             enabled=payload.get("enabled"),
             now=now,
         )
+    if command == "feed-delete":
+        return delete_feed(conn, feed_id=int(payload["feed_id"]))
     if command == "feed-search":
         return search_podcasts(payload["query"], limit=int(payload.get("limit", 8)))
     if command == "feed-probe":

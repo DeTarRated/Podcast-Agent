@@ -317,12 +317,20 @@ test("订阅与发现管理 API 路由到 discover.manage_cli 并拒绝普通 vi
       },
     });
     assert.equal(savedPolicy.statusCode, 200);
+
+    const deleted = await app.inject({
+      method: "DELETE",
+      url: "/api/discover/feeds/1",
+      headers: authorized(),
+    });
+    assert.equal(deleted.statusCode, 200);
     assert.deepEqual(
       calls.map((c) => [c.module, c.command]),
       [
         ["discover.manage_cli", "feeds-list"],
         ["discover.manage_cli", "feed-add"],
         ["discover.manage_cli", "policy-save"],
+        ["discover.manage_cli", "feed-delete"],
       ],
     );
   } finally {

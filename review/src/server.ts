@@ -312,6 +312,15 @@ export function buildApp(options: AppOptions = {}): FastifyInstance {
       return discoverCall("feed-update", payload, request);
     },
   );
+  app.delete(
+    "/api/discover/feeds/:feedId",
+    { schema: { params: feedParams } },
+    async (request) => {
+      assertAdmin(request);
+      const { feedId } = request.params as { feedId: number };
+      return discoverCall("feed-delete", { feed_id: feedId }, request);
+    },
+  );
   app.get(
     "/api/discover/search",
     { schema: { querystring: feedSearchQuery } },

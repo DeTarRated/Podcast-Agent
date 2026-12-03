@@ -2113,7 +2113,7 @@
       heroCopy.append(
         element("span", { className: "hero-kicker" }, "Discovery & Policy · 管理员配置"),
         element("h1", {}, "订阅与发现"),
-        element("p", { className: "hero-subtitle" }, "管理 RSS 节目源与 15 分钟轮询时的关注主题、别名及预过滤排除词；保存后下轮 cron 自动生效。"),
+        element("p", { className: "hero-subtitle" }, "管理 RSS 节目源与 15 分钟轮询时的关注主题、tag 及预过滤排除词；保存后下轮 cron 自动生效。"),
       );
       const stats = element("div", { className: "hero-stats" });
       const s1 = element("span", { className: "stat-pill" });
@@ -2357,7 +2357,16 @@
             showNotice(feed.enabled ? `已停用「${feed.name}」（不影响已在处理的期数）。` : `已重新启用「${feed.name}」。`, "success");
             await renderDiscover();
           });
-          actions.append(editBtn, toggleBtn);
+          const deleteBtn = actionButton("删除", "ghost-btn", async () => {
+            if (!window.confirm(`确定永久删除订阅源「${feed.name}」吗？\n\n已入库和在途的节目不受影响，仅移除该订阅源、候选去重记录及其单独策略覆盖。`)) {
+              return;
+            }
+            await api(`/api/discover/feeds/${feed.id}`, { method: "DELETE" });
+            showNotice(`已删除订阅源「${feed.name}」。`, "success");
+            await renderDiscover();
+          });
+          deleteBtn.style.color = "var(--danger-text)";
+          actions.append(editBtn, toggleBtn, deleteBtn);
           top.append(main, actions);
           card.append(top);
           if (feed.last_error) {
@@ -2414,12 +2423,12 @@
           baseStack.append(scopeWrap, unknownLabel);
           basePanel.append(baseStack);
 
-          // 2. Topics & Aliases
+          // 2. Topics & Tags
           const topicKeys = Object.keys(draftPolicy.topics || {});
           const topicsPanel = element("section", { className: "panel" });
           topicsPanel.append(
-            element("h2", {}, `关注主题与别名 (${topicKeys.length} / ${limits.max_topics})`),
-            element("p", { className: "muted", attributes: { style: "margin:4px 0 0;font-size:13px;" } }, "配置 cron 分类器重点关注的球队、赛事或人物，并补充中英文别名减少漏判。"),
+            element("h2", {}, `关注主题与 tag (${topicKeys.length} / ${limits.max_topics})`),
+            element("p", { className: "muted", attributes: { style: "margin:4px 0 0;font-size:13px;" } }, "配置 cron 分类器重点关注的球队、赛事或人物，并补充中英文 tag 减少漏判。"),
           );
 
           const topicGrid = element("div", { className: "topic-grid" });
@@ -2470,7 +2479,7 @@
             for (const alias of topic.aliases || []) {
               const chip = element("span", { className: "tag-chip" });
               chip.append(element("span", {}, alias));
-              const rm = element("button", { attributes: { type: "button", "aria-label": `删除别名 ${alias}` } }, "×");
+              const rm = element("button", { attributes: { type: "button", "aria-label": `删除 tag ${alias}` } }, "×");
               rm.addEventListener("click", () => {
                 topic.aliases = (topic.aliases || []).filter((a) => a !== alias);
                 markDirty(true);
@@ -2482,7 +2491,7 @@
 
             const aliasRow = element("div", { className: "form-inline" });
             const aliasInput = element("input", {
-              attributes: { type: "text", maxlength: "40", placeholder: `添加别名（最多 ${limits.max_aliases} 个）` },
+              attributes: { type: "text", maxlength: "40", placeholder: `添加 tag（最多 ${limits.max_aliases} 个）` },
             });
             const addAlias = () => {
               const parts = aliasInput.value.split(/[,，]/).map((s) => s.trim()).filter(Boolean);
@@ -2499,7 +2508,7 @@
                 addAlias();
               }
             });
-            const aliasBtn = element("button", { className: "secondary", attributes: { type: "button" } }, "添加别名");
+            const aliasBtn = element("button", { className: "secondary", attributes: { type: "button" } }, "添加 tag");
             aliasBtn.addEventListener("click", addAlias);
             aliasRow.append(aliasInput, aliasBtn);
 
@@ -2510,7 +2519,7 @@
           const addTopicForm = element("form", { className: "form-inline", attributes: { style: "margin-top:16px;flex-wrap:wrap;" } });
           const newTopicLabel = element("input", { attributes: { type: "text", maxlength: "40", placeholder: "新关注主题名称（如 Arsenal 男子足球队）" } });
           const newTopicKey = element("input", { attributes: { type: "text", maxlength: "30", placeholder: "英文标识 key（可留空自动生成）" } });
-          const newTopicAliases = element("input", { attributes: { type: "text", placeholder: "别名，逗号分隔（如 阿森纳, Gunners）" } });
+          const newTopicAliases = element("input", { attributes: { type: "text", placeholder: "tag，逗号分隔（如 阿森纳, Gunners）" } });
           const newTopicBtn = element("button", { className: "secondary", attributes: { type: "submit" } }, "+ 新增主题");
           newTopicBtn.disabled = topicKeys.length >= limits.max_topics;
           addTopicForm.addEventListener("submit", (ev) => {
