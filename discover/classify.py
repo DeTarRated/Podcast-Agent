@@ -70,7 +70,9 @@ def call_ref_for(feed_id: int, guid: str, title: str, summary: str) -> str:
     return f"classify:{feed_id}:{guid}:{digest}"
 
 
-def _estimate_request(model: str, system_prompt: str, title: str, summary: str) -> tuple[Decimal, int, str]:
+def _estimate_request(
+    model: str, system_prompt: str, title: str, summary: str
+) -> tuple[Decimal, int, str, Decimal, Decimal]:
     """使用显式版本化价格及token上限计算保守单次费用，不接受裸金额估算。"""
     if os.environ.get("PODCAST_CLASSIFY_PRICE_MODEL") != model:
         raise ClassificationError("分类价格配置模型缺失或与当前模型不匹配")
@@ -104,7 +106,37 @@ def _estimate_request(model: str, system_prompt: str, title: str, summary: str) 
         f"max_input_tokens={max_input_tokens};max_output_tokens={max_output_tokens};"
         f"input_usd_per_million={input_rate};output_usd_per_million={output_rate};source={source}"
     )
-    return estimate, max_output_tokens, basis
+    return estimate, max_output_tokens, basis, input_rate, output_rate
+
+
+def _actual_usage_cost(
+    usage: dict, input_rate: Decimal, output_rate: Decimal
+) -> tuple[Optional[Decimal], str]:
+    """按返回 token 与目录单价计算实际估算费用；token 缺失或非法时返回 None 保留保守预留。"""
+    prompt_tokens = usage.get("prompt_tokens")
+    completion_tokens = usage.get("completion_tokens")
+    total_tokens = usage.get("total_tokens")
+    valid = (
+        isinstance(prompt_tokens, int) and not isinstance(prompt_tokens, bool) and prompt_tokens >= 0
+        and isinstance(completion_tokens, int) and not isinstance(completion_tokens, bool) and completion_tokens >= 0
+    )
+    if not valid or (prompt_tokens == 0 and completion_tokens == 0):
+        return None, "usage_missing=true"
+    resolved_total = (
+        total_tokens
+        if isinstance(total_tokens, int) and not isinstance(total_tokens, bool) and total_tokens > 0
+        else prompt_tokens + completion_tokens
+    )
+    actual = (
+        Decimal(prompt_tokens) * input_rate + Decimal(completion_tokens) * output_rate
+    ) / Decimal(1_000_000)
+    if not actual.is_finite() or actual < 0:
+        return None, "usage_missing=true"
+    actual_str = format(actual.normalize(), "f")
+    return actual, (
+        f"prompt_tokens={prompt_tokens};completion_tokens={completion_tokens};"
+        f"total_tokens={resolved_total};cost_usd={actual_str};cost_source=catalog"
+    )
 
 
 class DeepSeekClassifier:
@@ -157,7 +189,7 @@ class DeepSeekClassifier:
         runtime_guard.assert_business_running()
         system_prompt = policy.prompt_for(current, topics)
         user_content = f"标题：{title}\n简介：{summary}"
-        estimate, max_output_tokens, estimate_basis = _estimate_request(
+        estimate, max_output_tokens, estimate_basis, input_rate, output_rate = _estimate_request(
             self.model, system_prompt, title, summary,
         )
         # 先取得分布式限流许可，再在SQLite预算锁内原子落 estimated intent。
@@ -232,10 +264,13 @@ class DeepSeekClassifier:
         except (KeyError, IndexError, TypeError, ValueError, json.JSONDecodeError) as exc:
             ledger.record_outcome(conn, call_ref, status="unknown")
             raise ClassificationError("分类响应无法解析，结果未知，禁止自动重试") from exc
-        usage_basis = (
-            f"{estimate_basis};prompt_tokens={usage.get('prompt_tokens')};"
-            f"completion_tokens={usage.get('completion_tokens')};"
-            f"total_tokens={usage.get('total_tokens')}"
+        actual_cost, usage_tail = _actual_usage_cost(usage, input_rate, output_rate)
+        usage_basis = f"{estimate_basis};{usage_tail}"
+        ledger.record_outcome(
+            conn,
+            call_ref,
+            status="success",
+            amount_est=actual_cost,
+            usage_basis=usage_basis,
         )
-        ledger.record_outcome(conn, call_ref, status="success", usage_basis=usage_basis)
         return ClassificationResult(relevant=decision["relevant"], reason=reason, call_ref=call_ref)

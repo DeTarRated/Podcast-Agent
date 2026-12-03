@@ -8,7 +8,9 @@
 - 音频固化（sha256 + 时长写入）
 - 产物清单生命周期与删除 Episode 后的外键级联
 - 账本 intent→outcome 两段式、call_ref 重复拒绝、unknown 对账态、非法 outcome/金额拒绝
-- reconcile_success 核销：仅 unknown→success，intent/failed/success/不存在均拒绝；外部请求claim仅一次
+- reconcile_success / reconcile_failed 核销：仅 unknown→success/failed，非 unknown 与缺失均拒绝；外部请求claim仅一次
+- reconcile_manual 带幂等键核销：支持 success 回填金额与 token、failed 释放预留、同键重放幂等与换键 409 拒绝
+- ledger CLI reconcile --status failed 核销路径
 """
 import sqlite3
 from decimal import Decimal
@@ -288,6 +290,117 @@ def test_ledger_reconcile_success_rejects_other_statuses(conn, status):
 def test_ledger_reconcile_success_missing_ref(conn):
     with pytest.raises(ValueError):
         ledger.reconcile_success(conn, "r:missing")
+
+
+def test_ledger_reconcile_failed_from_unknown_and_rejects_others(conn):
+    ledger.record_intent(
+        conn,
+        episode_id=None,
+        purpose="agent",
+        provider="deepseek",
+        model="deepseek-chat",
+        usage_basis="estimate=request_bound;bound_input_tokens=1000;bound_output_tokens=200",
+        amount_est=0.05,
+        call_ref="r:fail-ok",
+    )
+    ledger.record_outcome(conn, "r:fail-ok", status="unknown")
+    ledger.reconcile_failed(conn, "r:fail-ok", reason="后台核对无扣费;req=1")
+    row = ledger.get_by_ref(conn, "r:fail-ok")
+    assert row["status"] == "failed"
+    assert row["amount_est"] == pytest.approx(0.0)
+    assert "estimate=request_bound" in row["usage_basis"]
+    assert "reconciled=failed" in row["usage_basis"]
+    assert "reconcile_note=" in row["usage_basis"]
+
+    for st in ("intent", "failed", "success"):
+        _seed_ledger_with_status(conn, f"rf:{st}", st)
+        with pytest.raises(ledger.ReconcileStateError):
+            ledger.reconcile_failed(conn, f"rf:{st}", reason="test")
+        assert ledger.get_by_ref(conn, f"rf:{st}")["status"] == st
+
+
+def test_ledger_reconcile_manual_idempotency_and_validation(conn):
+    ledger.record_intent(
+        conn,
+        episode_id=None,
+        purpose="agent",
+        provider="deepseek",
+        model="deepseek-chat",
+        usage_basis="estimate=request_bound;bound_input_tokens=4000;bound_output_tokens=500",
+        amount_est=0.04,
+        call_ref="m:ok",
+    )
+    ledger.record_outcome(conn, "m:ok", status="unknown")
+
+    first = ledger.reconcile_manual(
+        conn,
+        "m:ok",
+        status="success",
+        request_id="req-1",
+        amount_est=0.0025,
+        input_tokens=120,
+        output_tokens=80,
+        note="账单核对通过",
+        now="2026-12-03T10:00:00+00:00",
+    )
+    assert first["reconciled"] is True
+    assert first["idempotent_replay"] is False
+    assert first["item"]["status"] == "success"
+    assert first["item"]["amount_est"] == pytest.approx(0.0025)
+    assert "input_tokens=120;output_tokens=80;total_tokens=200" in first["item"]["usage_basis"]
+    assert "cost_source=manual_reconcile" in first["item"]["usage_basis"]
+
+    # 同一幂等键重复提交应幂等返回
+    replay = ledger.reconcile_manual(
+        conn, "m:ok", status="success", request_id="req-1", amount_est=0.0025,
+    )
+    assert replay["idempotent_replay"] is True
+    assert replay["item"]["status"] == "success"
+
+    # 换幂等键再核销已终态记录应拒绝
+    with pytest.raises(ledger.ReconcileStateError):
+        ledger.reconcile_manual(conn, "m:ok", status="success", request_id="req-2")
+
+    # 不存在记录抛 ReconcileNotFoundError
+    with pytest.raises(ledger.ReconcileNotFoundError):
+        ledger.reconcile_manual(conn, "m:missing", status="failed", request_id="req-3")
+
+    # 标为 failed 时传非零金额应拒绝
+    _seed_ledger_with_status(conn, "m:bad-fail", "unknown")
+    with pytest.raises(ValueError, match="标为失败"):
+        ledger.reconcile_manual(
+            conn, "m:bad-fail", status="failed", request_id="req-4", amount_est=0.1,
+        )
+
+
+def test_ledger_cli_reconcile_failed(tmp_path, capsys):
+    import json
+    from state.ledger_cli import main
+
+    path = str(tmp_path / "reconcile-cli.db")
+    setup = db.connect(path)
+    db.init_schema(setup)
+    ledger.record_intent(
+        setup,
+        episode_id=None,
+        purpose="agent",
+        provider="deepseek",
+        model="deepseek-chat",
+        usage_basis="estimate=request_bound",
+        amount_est=0.03,
+        call_ref="cli:unk",
+    )
+    ledger.record_outcome(setup, "cli:unk", status="unknown")
+    setup.close()
+
+    assert main([
+        "reconcile", "--call-ref", "cli:unk", "--status", "failed",
+        "--reason", "供应商无计费", "--db", path,
+    ]) == 0
+    payload = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert payload["status"] == "success"
+    assert payload["data"]["status"] == "failed"
+    assert payload["data"]["amount_est"] == pytest.approx(0.0)
 
 
 def test_pending_includes_resumable_statuses(conn):

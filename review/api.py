@@ -23,7 +23,7 @@ from state import db
 from state.postgres import migrations as postgres_migrations
 
 REVIEW_COMMANDS = {
-    "usage-report", "inbox", "detail", "media-info", "create-revision",
+    "usage-report", "usage-reconcile", "inbox", "detail", "media-info", "create-revision",
     "save-override", "select-variant", "hold", "resume", "approve", "reject",
     "revise-published", "auto-approve-due",
 }

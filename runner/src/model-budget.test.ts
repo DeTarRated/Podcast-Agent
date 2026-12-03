@@ -477,8 +477,9 @@ test("预留按实际上下文与显式输出上限计算，不按模型窗口�
   const worstCase = (bigModel.contextWindow * 0.4 + bigModel.maxTokens * 0.6) / 1_000_000;
   assert.ok(reserved < worstCase, `reserved=${reserved} worst=${worstCase}`);
   assert.ok(reserved > 0);
-  // 依据必须标注实际输入/输出规模，便于审计。
-  assert.match(f.settlements.at(-1)?.basis ?? "", /input_tokens=\d+;output_tokens=\d+/);
+  // 依据必须标注预留上界与真实输入/输出规模，且键名不冲突。
+  assert.match(f.settlements.at(-1)?.basis ?? "", /bound_input_tokens=\d+;bound_output_tokens=\d+/);
+  assert.match(f.settlements.at(-1)?.basis ?? "", /;input_tokens=10;output_tokens=5;/);
 });
 
 test("默认输出上限来自配置，且不超过模型上限", async () => {
@@ -489,7 +490,7 @@ test("默认输出上限来自配置，且不超过模型上限", async () => {
     const guarded = budgetModels(f.models, { episodeId: 17 }, f.deps);
     const bigModel = { ...model, contextWindow: 1_000_000, maxTokens: 384_000 } as unknown as Model<any>;
     await guarded.completeSimple(bigModel, { messages: [{ role: "user", content: "hi", timestamp: 1 }] } as never, {});
-    assert.match(f.settlements.at(-1)?.basis ?? "", new RegExp(`output_tokens=${bigModel.maxTokens}`));
+    assert.match(f.settlements.at(-1)?.basis ?? "", new RegExp(`bound_output_tokens=${bigModel.maxTokens}`));
   } finally {
     delete process.env.PODCAST_MODEL_MAX_OUTPUT_TOKENS;
   }
@@ -501,7 +502,7 @@ test("子代理预授权按配置输入上界预留，不按模型窗口最坏�
   try {
     const bigModel = { ...model, contextWindow: 1_000_000, maxTokens: 384_000 } as unknown as Model<any>;
     const subagent = estimateSubagentRequest(bigModel, { messages: [] }, new Date("2026-11-15T00:00:00Z"));
-    assert.match(subagent.usageBasis, /input_tokens=40000/);
+    assert.match(subagent.usageBasis, /bound_input_tokens=40000/);
   } finally {
     delete process.env.PODCAST_SUBAGENT_INPUT_TOKENS;
   }
@@ -579,7 +580,7 @@ test("长字幕复核的预授权含待复核字幕、原文和系统提示，co
   const context = buildSubagentContext(input);
   assert.match(context.systemPrompt ?? "", /术语表/);
   const reservation = estimateSubagentRequest(bigModel, context, now);
-  const countFrom = (basis: string) => Number(/input_tokens=(\d+)/.exec(basis)?.[1]);
+  const countFrom = (basis: string) => Number(/bound_input_tokens=(\d+)/.exec(basis)?.[1]);
   assert.ok(countFrom(reservation.usageBasis) > 40_000);
   assert.ok(reservation.amount > estimateSubagentRequest(bigModel, { messages: context.messages }, now).amount);
 

@@ -123,7 +123,7 @@ function priceConfig(
   return {
     estimate,
     basis: `estimate=request_bound;pricing_date=${pricingDate};source=${safeSource};` +
-      `input_tokens=${inputTokens};output_tokens=${outputTokens};` +
+      `bound_input_tokens=${inputTokens};bound_output_tokens=${outputTokens};` +
       `context_window=${model.contextWindow};model_max_output=${model.maxTokens};` +
       `max_input_usd_per_million=${inputRate};max_output_usd_per_million=${outputRate}`,
   };

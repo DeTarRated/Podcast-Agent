@@ -58,8 +58,10 @@ def main(argv=None) -> int:
 
     p_reconcile = sub.add_parser("reconcile")
     p_reconcile.add_argument("--call-ref", required=True)
+    p_reconcile.add_argument("--status", choices=["success", "failed"], default="success")
     p_reconcile.add_argument("--usage-basis", default=None)
     p_reconcile.add_argument("--amount-est", type=Decimal, default=None)
+    p_reconcile.add_argument("--reason", default=None)
 
     p_get = sub.add_parser("get")
     p_get.add_argument("--call-ref", required=True)
@@ -115,13 +117,19 @@ def main(argv=None) -> int:
             print(json.dumps({"status": "success", "data": {"status": "intent", "call_ref": args.call_ref}}, ensure_ascii=False))
             return 0
         elif args.command == "reconcile":
-            # unknown → success 核销；可顺带回填真实 usage
-            ledger.reconcile_success(
-                conn, args.call_ref, amount_est=args.amount_est, usage_basis=args.usage_basis,
-            )
+            if args.status == "failed":
+                ledger.reconcile_failed(
+                    conn, args.call_ref, reason=args.reason, usage_basis=args.usage_basis,
+                )
+            else:
+                # unknown → success 核销；可顺带回填真实 usage
+                ledger.reconcile_success(
+                    conn, args.call_ref, amount_est=args.amount_est, usage_basis=args.usage_basis,
+                )
             row = ledger.get_by_ref(conn, args.call_ref)
             print(json.dumps({"status": "success", "data": {
                 "status": row["status"], "call_ref": args.call_ref,
+                "amount_est": row["amount_est"],
                 "usage_basis": row["usage_basis"],
             }}, ensure_ascii=False))
             return 0

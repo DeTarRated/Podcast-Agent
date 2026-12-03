@@ -4,6 +4,7 @@
 // - health 开放，HTML/API/音频要求 Basic Auth
 // - 完整 JSON Schema、Idempotency-Key、同源写保护
 // - HTTP 字段到 Python CLI 的映射与 stale_revision 409
+// - 用量报表支持 purpose=agent、model/days/offset 筛选，以及管理员网页核销 POST /api/usage/reconcile 与权限拦截
 // - 本地音频完整响应、HEAD、单段 Range、后缀 Range、416 与路径越界
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -155,35 +156,119 @@ test("Python stale_revision 映射为 409", async () => {
   }
 });
 
-test("用量报表支持筛选并拒绝非法 limit", async () => {
+test("用量报表支持 purpose=agent、时间/模型/分页筛选并拒绝非法参数", async () => {
   let captured: Record<string, unknown> | undefined;
   const app = buildApp({
     auth: AUTH,
-    pythonRunner: async (command, payload) => {
+    pythonRunner: async (_command, payload) => {
       captured = payload;
       return {
-        summary: { call_count: 1, total_amount: 0.01 },
-        filters: { episodes: [], purposes: [], providers: [], statuses: [] },
-        items: [], truncated: false, r2_note: "R2 另算",
+        summary: { call_count: 1, total_amount: 0.01, confirmed_amount: 0.01, reserved_amount: 0 },
+        by_purpose: {},
+        by_episode: [],
+        filters: { episodes: [], purposes: ["agent"], providers: [], models: [], statuses: [] },
+        items: [], offset: 0, limit: 100, total_count: 0, has_more: false, truncated: false, r2_note: "R2 另算",
       } as any;
     },
   });
   try {
     const response = await app.inject({
-      method: "GET", url: "/api/usage?purpose=highlights&status=unknown&limit=100", headers: authorized(),
+      method: "GET",
+      url: "/api/usage?purpose=agent&status=unknown&model=deepseek-chat&days=7&limit=100&offset=20",
+      headers: authorized(),
     });
     assert.equal(response.statusCode, 200);
     assert.deepEqual(captured, {
       episode_id: undefined,
-      purpose: "highlights",
+      purpose: "agent",
       status: "unknown",
       provider: undefined,
+      model: "deepseek-chat",
+      days: 7,
       limit: 100,
+      offset: 20,
     });
-    const invalid = await app.inject({ method: "GET", url: "/api/usage?limit=501", headers: authorized() });
-    assert.equal(invalid.statusCode, 400);
+    const invalidLimit = await app.inject({ method: "GET", url: "/api/usage?limit=501", headers: authorized() });
+    assert.equal(invalidLimit.statusCode, 400);
+    const invalidPurpose = await app.inject({ method: "GET", url: "/api/usage?purpose=BAD%20VALUE!", headers: authorized() });
+    assert.equal(invalidPurpose.statusCode, 400);
   } finally {
     await app.close();
+  }
+});
+
+test("管理员网页核销 POST /api/usage/reconcile 要求 Idempotency-Key 并拦截普通 viewer", async () => {
+  let captured: Record<string, unknown> | undefined;
+  const app = buildApp({
+    auth: AUTH,
+    pythonRunner: async (command, payload) => {
+      assert.equal(command, "usage-reconcile");
+      captured = payload;
+      return { reconciled: true, idempotent_replay: false, item: { call_ref: payload.call_ref, status: payload.status } } as any;
+    },
+  });
+  try {
+    const missingKey = await app.inject({
+      method: "POST",
+      url: "/api/usage/reconcile",
+      headers: authorized(),
+      payload: { callRef: "agent:19:abc", status: "failed", note: "未扣费" },
+    });
+    assert.equal(missingKey.statusCode, 400);
+
+    const ok = await app.inject({
+      method: "POST",
+      url: "/api/usage/reconcile",
+      headers: authorized({ "idempotency-key": "rec-1" }),
+      payload: {
+        callRef: "agent:19:abc",
+        status: "success",
+        amountEst: 0.0042,
+        inputTokens: 120,
+        outputTokens: 90,
+        note: "DeepSeek 后台实算",
+      },
+    });
+    assert.equal(ok.statusCode, 200);
+    assert.deepEqual(captured, {
+      call_ref: "agent:19:abc",
+      status: "success",
+      amount_est: 0.0042,
+      input_tokens: 120,
+      output_tokens: 90,
+      note: "DeepSeek 后台实算",
+      request_id: "rec-1",
+    });
+  } finally {
+    await app.close();
+  }
+
+  // 多用户普通 viewer 不允许核销
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async () =>
+    new Response(
+      JSON.stringify({ status: "success", data: { id: 9, email: "viewer@example.com", role: "viewer" } }),
+      { status: 200 },
+    )) as typeof fetch;
+  const multiApp = buildApp({
+    auth: AUTH,
+    domainUrl: "http://domain",
+    domainToken: "internal",
+    multiUser: true,
+    pythonRunner: runnerWith(() => ({ reconciled: true })),
+  });
+  try {
+    const denied = await multiApp.inject({
+      method: "POST",
+      url: "/api/usage/reconcile",
+      headers: { cookie: "podcast_session=viewer-token", "idempotency-key": "rec-viewer" },
+      payload: { callRef: "agent:19:abc", status: "failed" },
+    });
+    assert.equal(denied.statusCode, 403);
+    assert.equal(denied.json().error.code, "forbidden");
+  } finally {
+    await multiApp.close();
+    globalThis.fetch = originalFetch;
   }
 });
 

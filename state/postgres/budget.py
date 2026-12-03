@@ -108,6 +108,8 @@ def _scope_spend(conn, *, scope: str, period: str, user_id: Optional[int], episo
         raise BudgetDataError("SQLite 权威账本读取失败") from exc
     total = Decimal(0)
     for row in rows:
+        if row["status"] == "failed":
+            continue
         if scope == "episode" and row["episode_id"] != episode_id:
             continue
         triggered = _parse_timestamp(row["triggered_at"])

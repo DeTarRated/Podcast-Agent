@@ -48,11 +48,12 @@
 | 方法与路径 | 功能 | 主要参数 |
 | --- | --- | --- |
 | `GET /api/health` | Fastify 健康检查 | 无；公开 |
-| `GET /api/usage` | 只读消费记录、汇总、筛选和异常状态 | `episodeId`、`purpose`、`status`、`provider`、`limit` |
+| `GET /api/usage` | 消费记录、按环节／按节目汇总、筛选、分页和异常状态 | `episodeId`、`purpose`、`status`、`provider`、`model`、`days`、`limit`、`offset` |
+| `POST /api/usage/reconcile` | 管理员核销 `unknown` 待对账账本记录（确认已计费或未计费） | 仅 `owner`／`admin`，需 `Idempotency-Key`；`callRef`、`status=success/failed`，可选 `amountEst`、`inputTokens`、`outputTokens`、`note` |
 
-用量用途包括 `transcribe`、`translate`、`review`、`research`、`highlights`、`classify`；状态包括 `intent`、`success`、`failed`、`unknown`。金额区分账本估算、模型返回成本和未对账，不把 NULL 显示为零。
+用量用途涵盖账本真实写入值（如 `transcribe`、`translate`、`review`、`research`、`highlights`、`classify`、`agent`，参数按小写标识格式校验，不再受静态枚举限制）；状态包括 `intent`、`success`、`failed`、`unknown`。顶栏拆分已确认费用（`success`）与在途／待对账预留（`intent` + `unknown`），`failed` 不计入费用总额；金额来源区分 `provider_usage`、`catalog_actual`、`manual_reconcile`、`budget_bound`、`ledger_estimate`、`model_usage`、`failed_unbilled` 与 `unpriced`，不把未知金额显示为零。
 
-实现文件：`state/ledger_report.py`、`review/cli.py`、`review/src/server.ts`。
+实现文件：`state/ledger.py`、`state/ledger_report.py`、`review/cli.py`、`review/api.py`、`review/src/server.ts`。
 
 ### 审核箱与审核详情
 

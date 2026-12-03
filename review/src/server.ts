@@ -92,10 +92,27 @@ const usageQuery = {
   additionalProperties: false,
   properties: {
     episodeId: { type: "integer", minimum: 1 },
-    purpose: { type: "string", enum: ["transcribe", "translate", "review", "research", "highlights", "classify"] },
+    purpose: { type: "string", minLength: 1, maxLength: 64, pattern: "^[a-z][a-z0-9_-]*$" },
     status: { type: "string", enum: ["intent", "success", "failed", "unknown"] },
     provider: { type: "string", minLength: 1, maxLength: 100 },
+    model: { type: "string", minLength: 1, maxLength: 120 },
+    days: { type: "integer", minimum: 1, maximum: 3650 },
     limit: { type: "integer", minimum: 1, maximum: 500 },
+    offset: { type: "integer", minimum: 0, maximum: 100000 },
+  },
+} as const;
+
+const usageReconcileBody = {
+  type: "object",
+  required: ["callRef", "status"],
+  additionalProperties: false,
+  properties: {
+    callRef: { type: "string", minLength: 1, maxLength: 256 },
+    status: { type: "string", enum: ["success", "failed"] },
+    amountEst: { anyOf: [{ type: "number", minimum: 0, maximum: 1000 }, { type: "null" }] },
+    inputTokens: { anyOf: [{ type: "integer", minimum: 0, maximum: 100_000_000 }, { type: "null" }] },
+    outputTokens: { anyOf: [{ type: "integer", minimum: 0, maximum: 100_000_000 }, { type: "null" }] },
+    note: { anyOf: [{ type: "string", maxLength: 500 }, { type: "null" }] },
   },
 } as const;
 
@@ -235,9 +252,9 @@ export function buildApp(options: AppOptions = {}): FastifyInstance {
     });
   const isAdmin = (request: FastifyRequest): boolean =>
     !request.user || request.user.role === "owner" || request.user.role === "admin";
-  const assertAdmin = (request: FastifyRequest): void => {
+  const assertAdmin = (request: FastifyRequest, message = "订阅与发现配置仅允许管理员访问"): void => {
     if (!isAdmin(request)) {
-      throw new PythonCommandError("forbidden", "订阅与发现配置仅允许管理员访问");
+      throw new PythonCommandError("forbidden", message);
     }
   };
 
@@ -361,7 +378,34 @@ export function buildApp(options: AppOptions = {}): FastifyInstance {
         purpose: query.purpose,
         status: query.status,
         provider: query.provider,
+        model: query.model,
+        days: query.days,
         limit: query.limit,
+        offset: query.offset,
+      }, request);
+    },
+  );
+  app.post(
+    "/api/usage/reconcile",
+    { schema: { headers: writeHeaders, body: usageReconcileBody } },
+    async (request) => {
+      assertAdmin(request, "账本核销仅允许管理员操作");
+      const body = request.body as {
+        callRef: string;
+        status: "success" | "failed";
+        amountEst?: number | null;
+        inputTokens?: number | null;
+        outputTokens?: number | null;
+        note?: string | null;
+      };
+      return call("usage-reconcile", {
+        call_ref: body.callRef,
+        status: body.status,
+        amount_est: body.amountEst ?? null,
+        input_tokens: body.inputTokens ?? null,
+        output_tokens: body.outputTokens ?? null,
+        note: body.note ?? null,
+        request_id: requestId(request),
       }, request);
     },
   );

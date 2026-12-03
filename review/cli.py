@@ -8,7 +8,7 @@ import sys
 from typing import Optional
 
 from review import queries, service
-from state import allowlist, db, ledger_report, runtime_guard
+from state import allowlist, db, ledger, ledger_report, runtime_guard
 from state.postgres.user import allowed_resource_ids, can_access
 
 
@@ -48,7 +48,7 @@ def _authorize_episode(conn, payload, permission: str) -> None:
         resource_id=payload["episode_id"],
         permission=permission,
     ):
-        raise ReviewError("not_found", "节目不存在或无权访问")
+        raise service.ReviewError("not_found", "节目不存在或无权访问")
 
 
 def dispatch(conn: sqlite3.Connection, command: str, payload: dict, now: str) -> dict:
@@ -60,9 +60,32 @@ def dispatch(conn: sqlite3.Connection, command: str, payload: dict, now: str) ->
             purpose=payload.get("purpose"),
             status=payload.get("status"),
             provider=payload.get("provider"),
+            model=payload.get("model"),
+            days=payload.get("days"),
             limit=payload.get("limit", 500),
+            offset=payload.get("offset", 0),
             episode_ids=allowed_ids,
+            now=now,
         )
+    if command == "usage-reconcile":
+        if payload.get("_user_id") is not None and payload.get("_user_role") not in ("owner", "admin"):
+            raise service.ReviewError("forbidden", "账本核销仅允许管理员操作")
+        try:
+            return ledger.reconcile_manual(
+                conn,
+                payload["call_ref"],
+                status=payload["status"],
+                request_id=payload["request_id"],
+                amount_est=payload.get("amount_est"),
+                input_tokens=payload.get("input_tokens"),
+                output_tokens=payload.get("output_tokens"),
+                note=payload.get("note"),
+                now=now,
+            )
+        except ledger.ReconcileNotFoundError as exc:
+            raise service.ReviewError("not_found", str(exc)) from None
+        except ledger.ReconcileStateError as exc:
+            raise service.ReviewError("invalid_state", str(exc)) from None
     if command == "inbox":
         return queries.inbox(conn, allowed_ids=allowed_ids)
     if command == "detail":
@@ -152,7 +175,7 @@ def dispatch(conn: sqlite3.Connection, command: str, payload: dict, now: str) ->
         )
     if command == "auto-approve-due":
         if payload.get("_user_id") is not None and payload.get("_user_role") not in ("owner", "admin"):
-            raise ReviewError("invalid_state", "自动审批只允许管理员")
+            raise service.ReviewError("invalid_state", "自动审批只允许管理员")
         runtime_guard.assert_business_running()
         allow = allowlist.load()
         return service.auto_approve_due(

@@ -1,10 +1,11 @@
-"""账本只读管理报表测试；不修改任何账目。
+"""账本汇总报表与人工核销测试。
 
 模拟场景：
-- 混合账本估算、模型 usage 成本与未对账记录的汇总
-- 按用途、状态、供应商和 Episode 筛选
-- 无金额不记零、非法模型成本／预算金额拒绝、SQLite 权威账本读取与未知费用失败关闭
-- 异常状态计数、明细 limit 与汇总分离
+- 混合账本估算、模型 usage 成本、预算上界、人工核销、失败未计费与无金额记录的汇总与口径拆分
+- 顶栏拆分已确认费用（success）与在途／待对账预留（intent + unknown），failed 不计入费用与预算准入
+- 按用途（含 agent）、状态、供应商、模型、时间范围（days）、Episode 筛选与分页（offset/limit）
+- 按节目汇总（by_episode）及 $0.50 目标 / $0.55 上限预警状态
+- review.cli usage-reconcile 管理员核销、幂等重放与 viewer 角色拒绝
 """
 import sqlite3
 from datetime import datetime, timezone
@@ -123,3 +124,128 @@ def test_filters_and_limit_do_not_change_summary(conn):
     assert limited["summary"]["call_count"] == 3
     with pytest.raises(ValueError):
         ledger_report.usage_report(conn, limit=0)
+
+
+def test_cost_split_failed_exclusion_and_cost_source_refinement(tmp_path):
+    """拆分已确认费用与预留，排除 failed；细分 provider/catalog/budget_bound/manual_reconcile。"""
+    path = tmp_path / "split.db"
+    c = db.connect(path)
+    db.init_schema(c)
+    ep_ok = episode.create(c, guid="ep-ok", feed="feed-a", title="Normal Episode")
+    ep_over = episode.create(c, guid="ep-over", feed="feed-a", title="Expensive Episode")
+
+    rows = [
+        (ep_ok, "agent", "deepseek", "deepseek-chat", 0.012, "success",
+         "estimate=request_bound;bound_input_tokens=5000;bound_output_tokens=1000;input_tokens=120;output_tokens=80;total_tokens=200;cost_usd=0.012;cost_source=catalog",
+         "2026-12-02T10:00:00+00:00", "c:agent-ok"),
+        (ep_ok, "translate", "deepseek", "deepseek-chat", 0.08, "unknown",
+         "estimate=request_bound;bound_input_tokens=40000;bound_output_tokens=8192",
+         "2026-12-02T11:00:00+00:00", "c:unk-bound"),
+        (ep_ok, "classify", "deepseek", "deepseek-flash", 0.05, "failed",
+         "estimate=versioned_max_tokens;max_input_tokens=20000",
+         "2026-12-02T12:00:00+00:00", "c:failed-bound"),
+        (ep_ok, "review", "deepseek", "deepseek-reasoner", 0.02, "success",
+         "estimate=request_bound;cost_usd=0.02;cost_source=provider",
+         "2026-12-02T13:00:00+00:00", "c:provider-ok"),
+        (ep_over, "transcribe", "elevenlabs", "scribe_v2", 0.25, "success",
+         "audio_duration_secs=3600",
+         "2026-12-01T08:00:00+00:00", "c:ep2-transcribe"),
+        (ep_over, "review", "deepseek", "deepseek-reasoner", 0.35, "success",
+         "estimate=request_bound;usage_missing=true",
+         "2026-11-01T08:00:00+00:00", "c:ep2-old-review"),
+    ]
+    for ep_id, purpose, prov, mod, amt, st, basis, ts, ref in rows:
+        c.execute(
+            "INSERT INTO ledger (episode_id,purpose,provider,model,amount_est,status,usage_basis,triggered_at,call_ref) "
+            "VALUES (?,?,?,?,?,?,?,?,?)",
+            (ep_id, purpose, prov, mod, amt, st, basis, ts, ref),
+        )
+    c.commit()
+
+    report = ledger_report.usage_report(c, now="2026-12-03T12:00:00+00:00")
+    # 已确认费用仅含 4 条 success：0.012 + 0.02 + 0.25 + 0.35 = 0.632
+    assert report["summary"]["confirmed_amount"] == pytest.approx(0.632)
+    assert report["summary"]["total_amount"] == pytest.approx(0.632)
+    # 预留仅含 unknown（0.08），failed（0.05）不计入
+    assert report["summary"]["reserved_amount"] == pytest.approx(0.08)
+    assert report["summary"]["failed_count"] == 1
+    assert report["summary"]["unpriced_count"] == 0
+    assert report["summary"]["over_budget_episode_count"] == 1
+    assert "agent" in report["filters"]["purposes"]
+    assert "deepseek-reasoner" in report["filters"]["models"]
+
+    by_ref = {item["call_ref"]: item for item in report["items"]}
+    assert by_ref["c:agent-ok"]["cost_source"] == "catalog_actual"
+    assert by_ref["c:provider-ok"]["cost_source"] == "provider_usage"
+    assert by_ref["c:unk-bound"]["cost_source"] == "budget_bound"
+    assert by_ref["c:ep2-old-review"]["cost_source"] == "budget_bound"
+    assert by_ref["c:failed-bound"]["cost_source"] == "failed_unbilled"
+
+    by_ep = {ep["episode_id"]: ep for ep in report["by_episode"]}
+    assert by_ep[ep_ok]["budget_status"] == "ok"
+    assert by_ep[ep_ok]["confirmed_amount"] == pytest.approx(0.032)
+    assert by_ep[ep_ok]["reserved_amount"] == pytest.approx(0.08)
+    assert by_ep[ep_over]["budget_status"] == "over"
+    assert by_ep[ep_over]["confirmed_amount"] == pytest.approx(0.60)
+
+    # 时间范围 days=7 应排除 2026-11-01 的记录
+    recent = ledger_report.usage_report(c, days=7, now="2026-12-03T12:00:00+00:00")
+    assert recent["summary"]["call_count"] == 5
+    assert recent["summary"]["confirmed_amount"] == pytest.approx(0.282)
+
+    # 按 model 筛选与 offset/limit 分页
+    model_filtered = ledger_report.usage_report(c, model="deepseek-reasoner", limit=1, offset=1)
+    assert model_filtered["total_count"] == 2
+    assert len(model_filtered["items"]) == 1
+    assert model_filtered["has_more"] is False
+
+    # 预算准入 _scope_spend 跳过 failed 行（即使 failed 行仍带着 amount_est 或为 NULL）
+    spend = _scope_spend(
+        c, scope="global", period="task", user_id=None, episode_id=None,
+        now=datetime(2026, 12, 3, 12, tzinfo=timezone.utc),
+    )
+    assert spend == Decimal("0.712")
+    c.close()
+
+
+def test_review_cli_usage_reconcile_admin_and_viewer_guard(tmp_path):
+    from review import cli as review_cli, service as review_service
+
+    c = db.connect(tmp_path / "cli-reconcile.db")
+    db.init_schema(c)
+    ledger.record_intent(
+        c, episode_id=None, purpose="agent", provider="deepseek", model="deepseek-chat",
+        usage_basis="estimate=request_bound", amount_est=0.06, call_ref="agent:1:abc",
+    )
+    ledger.record_outcome(c, "agent:1:abc", status="unknown")
+
+    # 普通 viewer 被拒
+    with pytest.raises(review_service.ReviewError) as exc_info:
+        review_cli.dispatch(
+            c,
+            "usage-reconcile",
+            {"call_ref": "agent:1:abc", "status": "failed", "request_id": "k1", "_user_id": 2, "_user_role": "viewer"},
+            "2026-12-03T12:00:00+00:00",
+        )
+    assert exc_info.value.code == "forbidden"
+
+    # 管理员核销成功并支持幂等重放
+    res = review_cli.dispatch(
+        c,
+        "usage-reconcile",
+        {
+            "call_ref": "agent:1:abc", "status": "success", "amount_est": 0.005,
+            "input_tokens": 500, "output_tokens": 120, "note": "已核对账单",
+            "request_id": "k-admin-1", "_user_id": 1, "_user_role": "admin",
+        },
+        "2026-12-03T12:00:00+00:00",
+    )
+    assert res["reconciled"] is True
+    assert res["item"]["status"] == "success"
+    assert res["item"]["amount_est"] == pytest.approx(0.005)
+
+    # 报表中识别为 manual_reconcile
+    report = ledger_report.usage_report(c, purpose="agent")
+    assert report["items"][0]["cost_source"] == "manual_reconcile"
+    assert report["summary"]["confirmed_amount"] == pytest.approx(0.005)
+    c.close()

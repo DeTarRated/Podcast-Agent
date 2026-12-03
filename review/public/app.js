@@ -56,6 +56,33 @@
     research: "专名调研",
     highlights: "看点生成",
     classify: "节目分类",
+    agent: "Agent 编排",
+  };
+
+  const PURPOSE_COLORS = {
+    transcribe: "#2a7b5f",
+    translate: "#366899",
+    review: "#9b6b2f",
+    agent: "#7d4f8a",
+    classify: "#3b7f7c",
+    highlights: "#b35c44",
+    research: "#6c757d",
+  };
+
+  const COST_SOURCE_LABELS = {
+    provider_usage: "供应商计费",
+    catalog_actual: "目录实算",
+    manual_reconcile: "人工核销",
+    budget_bound: "预算上界（未核销）",
+    failed_unbilled: "未计费",
+    ledger_estimate: "账本估算",
+    model_usage: "模型返回",
+    unpriced: "无金额",
+  };
+
+  const PROVIDER_BILLING_URLS = {
+    deepseek: { label: "DeepSeek 后台用量 ↗", url: "https://platform.deepseek.com/usage" },
+    elevenlabs: { label: "ElevenLabs 后台账单 ↗", url: "https://elevenlabs.io/app/subscription" },
   };
 
   const USAGE_STATUS_LABELS = {
@@ -65,7 +92,12 @@
     intent: "进行中",
   };
 
+  const USAGE_PAGE_LIMIT = 100;
+
   const operationKeys = new Map();
+  let currentUser = { is_admin: false, role: null, email: null, loaded: false };
+  let userRolePromise = null;
+  let activeModalClose = null;
   let playbackSource = null;
   let playbackRoute = null;
   let playbackHighlights = [];
@@ -538,6 +570,10 @@
 
   window.addEventListener("keydown", (event) => {
     if (event.key === "Escape") {
+      if (typeof activeModalClose === "function") {
+        activeModalClose();
+        return;
+      }
       if (shortcutsModal && !shortcutsModal.hidden) {
         closeShortcutsModal();
         return;
@@ -1852,13 +1888,47 @@
 
   /* ---------- Usage & Cost View (#/usage) ---------- */
 
-  function usageQuery(params) {
+  function usageApiQuery(params) {
     const query = new URLSearchParams();
-    for (const [key, value] of Object.entries(params)) {
+    for (const key of ["episodeId", "purpose", "status", "provider", "model", "days", "limit", "offset"]) {
+      const value = params[key];
       if (value !== "" && value !== undefined && value !== null) query.set(key, String(value));
     }
     const text = query.toString();
     return text ? `?${text}` : "";
+  }
+
+  function usageHashFor(params) {
+    const query = new URLSearchParams();
+    for (const key of ["episodeId", "purpose", "status", "provider", "model", "days", "view"]) {
+      const value = params[key];
+      if (value !== "" && value !== undefined && value !== null) {
+        if (key === "view" && value === "calls") continue;
+        query.set(key, String(value));
+      }
+    }
+    const text = query.toString();
+    return text ? `#/usage?${text}` : "#/usage";
+  }
+
+  function parseUsageParamsFromQuery(query) {
+    const params = {};
+    for (const key of ["episodeId", "purpose", "status", "provider", "model", "days"]) {
+      const val = query.get(key);
+      if (val) params[key] = val;
+    }
+    const view = query.get("view");
+    params.view = view === "episodes" ? "episodes" : "calls";
+    return params;
+  }
+
+  function navigateUsage(nextParams) {
+    const normalized = { ...nextParams, view: nextParams.view === "episodes" ? "episodes" : "calls" };
+    const nextHash = usageHashFor(normalized);
+    if (location.hash !== nextHash) {
+      history.replaceState(null, "", nextHash);
+    }
+    loadUsage(normalized);
   }
 
   function formatUsd(amount) {
@@ -1867,6 +1937,729 @@
     if (value === 0) return "$0.00";
     if (value < 0.01) return `$${value.toFixed(4)}`;
     return `$${value.toFixed(3)}`;
+  }
+
+  function formatInt(value) {
+    const num = Number(value);
+    if (!Number.isFinite(num)) return String(value ?? "");
+    return Math.round(num).toLocaleString("zh-CN");
+  }
+
+  function formatAudioDurationCompact(seconds) {
+    const total = Math.round(Number(seconds));
+    if (!Number.isFinite(total) || total <= 0) return "";
+    const hours = Math.floor(total / 3600);
+    const mins = Math.floor((total % 3600) / 60);
+    const secs = total % 60;
+    if (hours > 0) return `${hours}小时${String(mins).padStart(2, "0")}分${String(secs).padStart(2, "0")}秒`;
+    if (mins > 0) return `${mins}分${String(secs).padStart(2, "0")}秒`;
+    return `${secs}秒`;
+  }
+
+  function decodeBasisToken(raw) {
+    if (raw === undefined || raw === null) return "";
+    try {
+      return decodeURIComponent(String(raw));
+    } catch (_) {
+      return String(raw).replaceAll("%3D", "=").replaceAll("%3B", ";").replaceAll("%25", "%");
+    }
+  }
+
+  function parseUsageBasis(raw) {
+    const text = String(raw || "").trim();
+    const info = {
+      raw: text,
+      entries: [],
+      actualInput: null,
+      actualOutput: null,
+      cacheRead: null,
+      cacheWrite: null,
+      totalTokens: null,
+      boundInput: null,
+      boundOutput: null,
+      audioSeconds: null,
+      usageMissing: false,
+      errorMessage: "",
+      pricingDate: "",
+      pricingSource: "",
+      contextWindow: null,
+      modelMaxOutput: null,
+      maxInputRate: "",
+      maxOutputRate: "",
+      estimateType: "",
+      costUsd: null,
+      costSource: "",
+      reconciled: "",
+      reconcileNote: "",
+      reconciledAt: "",
+    };
+    if (!text) return info;
+
+    const inputOccurrences = [];
+    const outputOccurrences = [];
+    const toNumber = (val) => {
+      const n = Number(val);
+      return Number.isFinite(n) && n >= 0 ? n : null;
+    };
+
+    for (const segment of text.split(";")) {
+      const part = segment.trim();
+      if (!part) continue;
+      const eq = part.indexOf("=");
+      if (eq < 0) {
+        const secMatch = /^(\d+(?:\.\d+)?)\s*(?:s|sec|secs|seconds?)$/i.exec(part);
+        if (secMatch) info.audioSeconds = toNumber(secMatch[1]);
+        continue;
+      }
+      const key = part.slice(0, eq).trim();
+      const val = part.slice(eq + 1).trim();
+      if (!key) continue;
+      info.entries.push([key, val]);
+
+      if (key === "estimate") info.estimateType = val;
+      else if (key === "bound_input_tokens" || key === "max_input_tokens") info.boundInput = toNumber(val);
+      else if (key === "bound_output_tokens" || key === "max_output_tokens") info.boundOutput = toNumber(val);
+      else if (key === "input_tokens") inputOccurrences.push(toNumber(val));
+      else if (key === "output_tokens") outputOccurrences.push(toNumber(val));
+      else if (key === "prompt_tokens") info.actualInput = toNumber(val);
+      else if (key === "completion_tokens") info.actualOutput = toNumber(val);
+      else if (key === "cache_read_tokens" || key === "cache_read") info.cacheRead = toNumber(val);
+      else if (key === "cache_write_tokens" || key === "cache_write") info.cacheWrite = toNumber(val);
+      else if (key === "total_tokens") info.totalTokens = toNumber(val);
+      else if (key === "audio_duration_secs" || key === "duration_secs") info.audioSeconds = toNumber(val);
+      else if (key === "usage_missing") info.usageMissing = val === "true";
+      else if (key === "error" || key === "upstream_error") info.errorMessage = decodeBasisToken(val);
+      else if (key === "pricing_date") info.pricingDate = val;
+      else if (key === "source") info.pricingSource = decodeBasisToken(val);
+      else if (key === "context_window") info.contextWindow = toNumber(val);
+      else if (key === "model_max_output") info.modelMaxOutput = toNumber(val);
+      else if (key === "max_input_usd_per_million" || key === "input_usd_per_million") info.maxInputRate = val;
+      else if (key === "max_output_usd_per_million" || key === "output_usd_per_million") info.maxOutputRate = val;
+      else if (key === "cost_usd") info.costUsd = toNumber(val);
+      else if (key === "cost_source") info.costSource = val;
+      else if (key === "reconciled") info.reconciled = val;
+      else if (key === "reconcile_note") info.reconcileNote = decodeBasisToken(val);
+      else if (key === "reconciled_at") info.reconciledAt = decodeBasisToken(val);
+    }
+
+    // 兼容历史数据：旧版 model-budget 在 estimate=request_bound 中也写了 input_tokens/output_tokens，
+    // 调用后再追加一次真实值。两次出现时前者是上界、后者是真实消耗；单次出现且无实际统计时视为上界。
+    if (inputOccurrences.length >= 2) {
+      if (info.boundInput === null) info.boundInput = inputOccurrences[0];
+      if (info.actualInput === null) info.actualInput = inputOccurrences[inputOccurrences.length - 1];
+    } else if (inputOccurrences.length === 1 && info.actualInput === null) {
+      const looksBoundOnly =
+        info.estimateType === "request_bound" &&
+        info.boundInput === null &&
+        info.totalTokens === null &&
+        info.costUsd === null &&
+        !info.costSource &&
+        info.reconciled !== "success";
+      if (looksBoundOnly) info.boundInput = inputOccurrences[0];
+      else info.actualInput = inputOccurrences[0];
+    }
+
+    if (outputOccurrences.length >= 2) {
+      if (info.boundOutput === null) info.boundOutput = outputOccurrences[0];
+      if (info.actualOutput === null) info.actualOutput = outputOccurrences[outputOccurrences.length - 1];
+    } else if (outputOccurrences.length === 1 && info.actualOutput === null) {
+      const looksBoundOnly =
+        info.estimateType === "request_bound" &&
+        info.boundOutput === null &&
+        info.totalTokens === null &&
+        info.costUsd === null &&
+        !info.costSource &&
+        info.reconciled !== "success";
+      if (looksBoundOnly) info.boundOutput = outputOccurrences[0];
+      else info.actualOutput = outputOccurrences[0];
+    }
+
+    return info;
+  }
+
+  function buildUsageSummaryContent(item, parsed) {
+    const wrap = element("div", { className: "usage-summary-cell" });
+    const parts = [];
+    if (parsed.audioSeconds !== null && parsed.audioSeconds > 0) {
+      parts.push(`音频 ${formatAudioDurationCompact(parsed.audioSeconds)}`);
+    } else if (parsed.actualInput !== null || parsed.actualOutput !== null || parsed.totalTokens !== null) {
+      const segs = [];
+      if (parsed.actualInput !== null) segs.push(`输入 ${formatInt(parsed.actualInput)}`);
+      if (parsed.actualOutput !== null) segs.push(`输出 ${formatInt(parsed.actualOutput)}`);
+      if (parsed.cacheRead !== null && parsed.cacheRead > 0) segs.push(`缓存读 ${formatInt(parsed.cacheRead)}`);
+      if (parsed.cacheWrite !== null && parsed.cacheWrite > 0) segs.push(`缓存写 ${formatInt(parsed.cacheWrite)}`);
+      const total = parsed.totalTokens ?? ((parsed.actualInput || 0) + (parsed.actualOutput || 0) + (parsed.cacheRead || 0) + (parsed.cacheWrite || 0));
+      let line = segs.join(" · ");
+      if (total > 0) line += `（共 ${formatInt(total)} tok）`;
+      if (line) parts.push(line);
+    } else if (parsed.boundInput !== null || parsed.boundOutput !== null) {
+      const segs = [];
+      if (parsed.boundInput !== null) segs.push(`输入 ≤${formatInt(parsed.boundInput)}`);
+      if (parsed.boundOutput !== null) segs.push(`输出 ≤${formatInt(parsed.boundOutput)}`);
+      parts.push(`预留上界 · ${segs.join(" · ")}`);
+    } else if (parsed.raw) {
+      parts.push(parsed.raw.length > 64 ? `${parsed.raw.slice(0, 64)}…` : parsed.raw);
+    } else {
+      parts.push("未记录");
+    }
+
+    wrap.append(element("div", { className: "usage-summary-line" }, parts.join(" · ")));
+
+    const tags = element("div", { className: "usage-summary-tags" });
+    if (parsed.usageMissing) {
+      tags.append(element("span", { className: "badge gold" }, "用量缺失"));
+    }
+    if (parsed.errorMessage || item.status === "failed") {
+      if (parsed.errorMessage) {
+        tags.append(element("span", { className: "badge danger", attributes: { title: parsed.errorMessage } }, "请求异常"));
+      }
+    }
+    if (parsed.reconciled === "success") {
+      tags.append(element("span", { className: "badge neutral", attributes: { title: parsed.reconcileNote || "人工核销为已计费" } }, "人工核销"));
+    } else if (parsed.reconciled === "failed") {
+      tags.append(element("span", { className: "badge neutral", attributes: { title: parsed.reconcileNote || "人工核销为未计费" } }, "已核销未扣费"));
+    }
+    if (parsed.reconcileNote) {
+      tags.append(element("span", { className: "usage-note-inline", attributes: { title: parsed.reconcileNote } }, `备注：${parsed.reconcileNote}`));
+    }
+    if (tags.childNodes.length > 0) wrap.append(tags);
+    return wrap;
+  }
+
+  function formatCallRefShort(callRef) {
+    const value = String(callRef || "");
+    if (value.length <= 28) return value;
+    const lastColon = value.lastIndexOf(":");
+    if (lastColon > 0) {
+      const prefix = value.slice(0, lastColon + 1);
+      const tail = value.slice(lastColon + 1);
+      if (tail.length >= 16) {
+        const shortPrefix = prefix.length > 22 ? `${prefix.slice(0, 18)}…:` : prefix;
+        return `${shortPrefix}${tail.slice(0, 6)}…${tail.slice(-5)}`;
+      }
+    }
+    return `${value.slice(0, 14)}…${value.slice(-8)}`;
+  }
+
+  async function copyText(text, button) {
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        await navigator.clipboard.writeText(text);
+      } else {
+        const area = document.createElement("textarea");
+        area.value = text;
+        area.style.position = "fixed";
+        area.style.opacity = "0";
+        document.body.append(area);
+        area.select();
+        document.execCommand("copy");
+        area.remove();
+      }
+      if (button) {
+        const prev = button.textContent;
+        button.textContent = "已复制";
+        button.classList.add("copied");
+        setTimeout(() => {
+          button.textContent = prev;
+          button.classList.remove("copied");
+        }, 1500);
+      }
+    } catch (_) {
+      showNotice("复制失败，请手动选中复制。");
+    }
+  }
+
+  function buildAuditDetailRow(item, parsed, colSpan) {
+    const tr = element("tr", { className: "usage-detail-row", attributes: { hidden: "" } });
+    const td = element("td", { attributes: { colspan: String(colSpan) } });
+    const panel = element("div", { className: "usage-audit-panel" });
+
+    const grid = element("dl", { className: "usage-audit-grid" });
+    const addField = (label, valueNode) => {
+      const box = element("div", { className: "usage-audit-item" });
+      box.append(element("dt", {}, label));
+      const dd = element("dd", {});
+      if (typeof valueNode === "string") dd.textContent = valueNode;
+      else dd.append(valueNode);
+      box.append(dd);
+      grid.append(box);
+    };
+
+    if (parsed.boundInput !== null || parsed.boundOutput !== null) {
+      addField(
+        "预算上界",
+        `输入 ≤${parsed.boundInput !== null ? formatInt(parsed.boundInput) : "-"} · 输出 ≤${parsed.boundOutput !== null ? formatInt(parsed.boundOutput) : "-"}`,
+      );
+    }
+    if (parsed.pricingDate) {
+      addField("定价日期", parsed.pricingDate);
+    }
+    if (parsed.maxInputRate || parsed.maxOutputRate) {
+      addField("目录单价（$/1M tok）", `输入 ${parsed.maxInputRate || "-"} · 输出 ${parsed.maxOutputRate || "-"}`);
+    }
+    if (parsed.contextWindow !== null || parsed.modelMaxOutput !== null) {
+      addField(
+        "模型规格",
+        `窗口 ${parsed.contextWindow !== null ? formatInt(parsed.contextWindow) : "-"} · 最大输出 ${parsed.modelMaxOutput !== null ? formatInt(parsed.modelMaxOutput) : "-"}`,
+      );
+    }
+    if (parsed.pricingSource) {
+      if (/^https:\/\//i.test(parsed.pricingSource)) {
+        addField(
+          "定价来源",
+          element("a", { attributes: { href: parsed.pricingSource, target: "_blank", rel: "noopener" } }, `${parsed.pricingSource} ↗`),
+        );
+      } else {
+        addField("定价来源", parsed.pricingSource);
+      }
+    }
+    if (item.amount_est !== null && item.amount_est !== undefined) {
+      addField("账本金额（amount_est）", `$${Number(item.amount_est).toFixed(6)}`);
+    }
+    if (item.model_cost !== null && item.model_cost !== undefined) {
+      addField("模型回报金额（cost_usd）", `$${Number(item.model_cost).toFixed(6)}`);
+    }
+    if (parsed.reconciled) {
+      addField("核销结果", `${parsed.reconciled === "success" ? "已确认计费" : "已确认未计费"}${parsed.reconciledAt ? `（${formatDate(parsed.reconciledAt)}）` : ""}`);
+    }
+    if (parsed.reconcileNote) {
+      addField("核销备注", parsed.reconcileNote);
+    }
+    if (parsed.errorMessage) {
+      addField("错误信息", parsed.errorMessage);
+    }
+
+    if (grid.childNodes.length > 0) panel.append(grid);
+
+    const rawHeader = element("div", { className: "usage-raw-header" });
+    rawHeader.append(element("span", { className: "muted" }, "原始 usage_basis（审计原文）"));
+    const copyBasisBtn = element("button", { className: "tiny-copy-btn", attributes: { type: "button" } }, "复制原文");
+    copyBasisBtn.addEventListener("click", () => copyText(item.usage_basis || "", copyBasisBtn));
+    rawHeader.append(copyBasisBtn);
+
+    const rawBox = element("code", { className: "usage-raw-code" }, item.usage_basis || "（空）");
+    panel.append(rawHeader, rawBox);
+    td.append(panel);
+    tr.append(td);
+    return tr;
+  }
+
+  function openReconcileModal(item, onSuccess) {
+    if (typeof activeModalClose === "function") activeModalClose();
+
+    const backdrop = element("div", { className: "modal-backdrop" });
+    const card = element("section", {
+      className: "modal-card usage-reconcile-modal",
+      attributes: { role: "dialog", "aria-modal": "true", "aria-labelledby": "reconcile-modal-title" },
+    });
+
+    const closeModal = () => {
+      backdrop.remove();
+      if (activeModalClose === closeModal) activeModalClose = null;
+    };
+    activeModalClose = closeModal;
+
+    const header = element("div", { className: "modal-header" });
+    header.append(element("h2", { attributes: { id: "reconcile-modal-title" } }, "核销待对账调用"));
+    const closeBtn = element("button", { className: "icon-button", attributes: { type: "button", "aria-label": "关闭核销弹窗" } }, "×");
+    closeBtn.addEventListener("click", closeModal);
+    header.append(closeBtn);
+
+    const meta = element("div", { className: "reconcile-meta" });
+    meta.append(
+      element("div", {}, `用途 / 模型：${PURPOSE_LABELS[item.purpose] || item.purpose} · ${item.provider || "未知"} / ${item.model || "未知"}`),
+      element("div", {}, `触发时间：${formatDate(item.triggered_at)} · 当前预留：${item.amount_est !== null && item.amount_est !== undefined ? formatUsd(item.amount_est) : "无金额"}`),
+    );
+    const refLine = element("div", { className: "reconcile-ref-line" });
+    refLine.append(
+      element("span", {}, "调用标识："),
+      element("code", { attributes: { title: item.call_ref } }, formatCallRefShort(item.call_ref)),
+    );
+    const copyRefBtn = element("button", { className: "tiny-copy-btn", attributes: { type: "button" } }, "复制");
+    copyRefBtn.addEventListener("click", () => copyText(item.call_ref, copyRefBtn));
+    refLine.append(copyRefBtn);
+    meta.append(refLine);
+
+    const providerLink = PROVIDER_BILLING_URLS[String(item.provider || "").toLowerCase()];
+    if (providerLink) {
+      meta.append(
+        element("div", { className: "reconcile-provider-link" }, "前往供应商后台核对扣费记录："),
+      );
+      meta.lastChild.append(
+        element("a", { attributes: { href: providerLink.url, target: "_blank", rel: "noopener" } }, providerLink.label),
+      );
+    }
+
+    const form = element("form", { className: "form-stack reconcile-form" });
+
+    const choiceGroup = element("div", { className: "reconcile-choices" });
+    const mkRadio = (value, title, desc, checked) => {
+      const label = element("label", { className: "reconcile-choice" });
+      const input = element("input", { attributes: { type: "radio", name: "reconcileStatus", value } });
+      input.checked = checked;
+      const body = element("span", {});
+      body.append(element("strong", {}, title), element("small", { className: "muted" }, desc));
+      label.append(input, body);
+      return { label, input };
+    };
+    const optSuccess = mkRadio("success", "确认已计费（标为成功）", "后台已产生扣费；可回填实际金额与 token，留空则沿用原预留金额。", true);
+    const optFailed = mkRadio("failed", "确认未计费（标为失败）", "后台确认未产生扣费；将标为 failed 并释放预留上界（计 $0.00）。", false);
+    choiceGroup.append(optSuccess.label, optFailed.label);
+
+    const successFields = element("div", { className: "reconcile-success-fields" });
+    const amountGroup = element("div", { className: "field-group" });
+    const amountInput = element("input", {
+      attributes: {
+        id: "reconcile-amount",
+        type: "number",
+        step: "0.000001",
+        min: "0",
+        max: "1000",
+        placeholder: item.amount_est !== null && item.amount_est !== undefined ? `留空沿用 ${Number(item.amount_est).toFixed(6)}` : "例如 0.0042",
+      },
+    });
+    amountGroup.append(element("label", { attributes: { for: "reconcile-amount" } }, "实际费用（USD，可选）"), amountInput);
+
+    const tokenRow = element("div", { className: "reconcile-token-row" });
+    const inGroup = element("div", { className: "field-group" });
+    const inInput = element("input", { attributes: { id: "reconcile-in-tok", type: "number", step: "1", min: "0", placeholder: "可选" } });
+    inGroup.append(element("label", { attributes: { for: "reconcile-in-tok" } }, "输入 tokens（可选）"), inInput);
+
+    const outGroup = element("div", { className: "field-group" });
+    const outInput = element("input", { attributes: { id: "reconcile-out-tok", type: "number", step: "1", min: "0", placeholder: "可选" } });
+    outGroup.append(element("label", { attributes: { for: "reconcile-out-tok" } }, "输出 tokens（可选）"), outInput);
+    tokenRow.append(inGroup, outGroup);
+    successFields.append(amountGroup, tokenRow);
+
+    const noteGroup = element("div", { className: "field-group" });
+    const noteInput = element("textarea", {
+      attributes: {
+        id: "reconcile-note",
+        rows: "2",
+        maxlength: "500",
+        placeholder: "核销说明（例如：已核对 DeepSeek 账单，实际扣费 / 无此调用记录）",
+      },
+    });
+    noteGroup.append(element("label", { attributes: { for: "reconcile-note" } }, "核销备注（可选）"), noteInput);
+
+    const syncMode = () => {
+      const isFailed = optFailed.input.checked;
+      successFields.hidden = isFailed;
+      amountInput.disabled = isFailed;
+      inInput.disabled = isFailed;
+      outInput.disabled = isFailed;
+    };
+    optSuccess.input.addEventListener("change", syncMode);
+    optFailed.input.addEventListener("change", syncMode);
+
+    const actions = element("div", { className: "reconcile-actions" });
+    const cancelBtn = element("button", { className: "secondary", attributes: { type: "button" } }, "取消");
+    cancelBtn.addEventListener("click", closeModal);
+    const submitBtn = element("button", { className: "primary", attributes: { type: "submit" } }, "提交核销");
+    actions.append(cancelBtn, submitBtn);
+
+    const scope = `reconcile:${item.call_ref}`;
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const targetStatus = optFailed.input.checked ? "failed" : "success";
+      const payload = {
+        callRef: item.call_ref,
+        status: targetStatus,
+        note: noteInput.value.trim() || null,
+      };
+      if (targetStatus === "success") {
+        if (amountInput.value.trim() !== "") {
+          const num = Number(amountInput.value);
+          if (!Number.isFinite(num) || num < 0) {
+            showNotice("实际费用必须为非负数字。");
+            return;
+          }
+          payload.amountEst = num;
+        }
+        if (inInput.value.trim() !== "") {
+          const n = Number(inInput.value);
+          if (!Number.isInteger(n) || n < 0) {
+            showNotice("输入 tokens 必须为非负整数。");
+            return;
+          }
+          payload.inputTokens = n;
+        }
+        if (outInput.value.trim() !== "") {
+          const n = Number(outInput.value);
+          if (!Number.isInteger(n) || n < 0) {
+            showNotice("输出 tokens 必须为非负整数。");
+            return;
+          }
+          payload.outputTokens = n;
+        }
+      }
+
+      submitBtn.disabled = true;
+      try {
+        await mutation("/api/usage/reconcile", scope, payload);
+        succeeded(scope);
+        closeModal();
+        showNotice(
+          targetStatus === "success" ? "已核销为成功并刷新账本统计。" : "已核销为失败未扣费，预留金额已释放。",
+          "success",
+        );
+        onSuccess();
+      } catch (error) {
+        handleError(error);
+      } finally {
+        submitBtn.disabled = false;
+      }
+    });
+
+    form.append(choiceGroup, successFields, noteGroup, actions);
+    card.append(header, meta, form);
+    backdrop.append(card);
+    backdrop.addEventListener("click", (event) => {
+      if (event.target === backdrop) closeModal();
+    });
+    document.body.append(backdrop);
+    syncMode();
+  }
+
+  function renderUsageCallRows(tbody, items, params, onReload) {
+    for (const item of items) {
+      const parsed = parseUsageBasis(item.usage_basis);
+      const isAlert = item.status === "unknown" || item.status === "failed";
+      const row = element("tr", { className: isAlert ? "usage-alert" : "" });
+      row.append(element("td", { className: "usage-time-cell" }, formatDate(item.triggered_at)));
+
+      const episodeCell = element("td", {});
+      if (item.episode_id) {
+        episodeCell.append(element("a", { attributes: { href: `#/episodes/${item.episode_id}` } }, item.title || item.guid));
+      } else {
+        episodeCell.append(element("span", { className: "muted" }, "不绑期数"));
+      }
+      row.append(episodeCell);
+
+      const modelCell = element("td", {});
+      modelCell.append(
+        element("div", {}, `${PURPOSE_LABELS[item.purpose] || item.purpose} · ${item.provider || "未知"}`),
+        element("div", { className: "muted" }, item.model || "未知模型"),
+      );
+      row.append(modelCell);
+
+      const basisCell = element("td", { className: "usage-basis" });
+      const summaryNode = buildUsageSummaryContent(item, parsed);
+      const toggleBtn = element("button", { className: "usage-detail-toggle", attributes: { type: "button", "aria-expanded": "false" } }, "详情 ▾");
+      basisCell.append(summaryNode, toggleBtn);
+      row.append(basisCell);
+
+      const costCell = element("td", { className: "cost-cell" });
+      if (item.cost_source === "failed_unbilled") {
+        costCell.append(
+          element("span", { className: "muted usage-unbilled" }, "—"),
+          element("div", { className: "muted" }, "未计费"),
+        );
+      } else if (item.cost_amount === null || item.cost_amount === undefined) {
+        costCell.append(element("span", { className: "badge gold" }, "无金额"));
+      } else {
+        let sourceLabel = COST_SOURCE_LABELS[item.cost_source] || "账本估算";
+        if (item.cost_source === "budget_bound" && parsed.usageMissing) {
+          sourceLabel = "预算上界（用量缺失）";
+        }
+        costCell.append(
+          element("strong", { attributes: { title: `$${Number(item.cost_amount).toFixed(6)}` } }, formatUsd(item.cost_amount)),
+          element("div", { className: "muted" }, sourceLabel),
+        );
+      }
+      row.append(costCell);
+
+      const statusCell = element("td", { className: "usage-status-cell" });
+      const badgeCls = item.status === "success" ? "badge" : isAlert ? "badge danger" : "badge neutral";
+      statusCell.append(element("span", { className: badgeCls }, USAGE_STATUS_LABELS[item.status] || item.status));
+      if (item.status === "unknown" && currentUser.is_admin) {
+        const reconcileBtn = element("button", { className: "reconcile-trigger-btn", attributes: { type: "button" } }, "核销");
+        reconcileBtn.addEventListener("click", () => openReconcileModal(item, onReload));
+        statusCell.append(reconcileBtn);
+      }
+      row.append(statusCell);
+
+      const refCell = element("td", { className: "call-ref" });
+      const refWrap = element("div", { className: "call-ref-wrap" });
+      refWrap.append(
+        element("code", { attributes: { title: item.call_ref } }, formatCallRefShort(item.call_ref)),
+      );
+      const copyBtn = element("button", { className: "tiny-copy-btn", attributes: { type: "button", "aria-label": "复制调用标识" } }, "复制");
+      copyBtn.addEventListener("click", () => copyText(item.call_ref, copyBtn));
+      refWrap.append(copyBtn);
+      refCell.append(refWrap);
+      row.append(refCell);
+
+      const detailRow = buildAuditDetailRow(item, parsed, 7);
+      toggleBtn.addEventListener("click", () => {
+        const opening = detailRow.hidden;
+        detailRow.hidden = !opening;
+        toggleBtn.setAttribute("aria-expanded", opening ? "true" : "false");
+        toggleBtn.textContent = opening ? "收起 ▴" : "详情 ▾";
+      });
+
+      tbody.append(row, detailRow);
+    }
+  }
+
+  function renderPurposeBreakdown(byPurpose, activePurpose, onTogglePurpose) {
+    const entries = Object.entries(byPurpose || {}).sort((a, b) => {
+      const diff = (Number(b[1].amount) || 0) - (Number(a[1].amount) || 0);
+      if (diff !== 0) return diff;
+      return (Number(b[1].count) || 0) - (Number(a[1].count) || 0);
+    });
+    if (entries.length === 0) return null;
+
+    const totalConfirmed = entries.reduce((sum, [, b]) => sum + (Number(b.amount) || 0), 0);
+    const totalCalls = entries.reduce((sum, [, b]) => sum + (Number(b.count) || 0), 0);
+
+    const panel = element("section", { className: "panel usage-purpose-panel" });
+    const heading = element("div", { className: "usage-purpose-head" });
+    heading.append(
+      element("strong", {}, "分环节费用分布"),
+      element("span", { className: "muted" }, totalConfirmed > 0 ? "按已确认费用占比 · 点击环节快速筛选" : "按调用次数占比 · 点击环节快速筛选"),
+    );
+
+    const bar = element("div", { className: "usage-purpose-bar", attributes: { role: "img", "aria-label": "分环节占比条" } });
+    const legend = element("div", { className: "usage-purpose-legend" });
+
+    for (const [purpose, stats] of entries) {
+      const amount = Number(stats.amount) || 0;
+      const reserved = Number(stats.reserved_amount) || 0;
+      const count = Number(stats.count) || 0;
+      const weight = totalConfirmed > 0 ? (amount / totalConfirmed) * 100 : totalCalls > 0 ? (count / totalCalls) * 100 : 0;
+      const color = PURPOSE_COLORS[purpose] || "#6c757d";
+      if (weight > 0) {
+        const seg = element("span", {
+          className: "usage-purpose-seg",
+          attributes: { title: `${PURPOSE_LABELS[purpose] || purpose}：${formatUsd(amount)}（${weight.toFixed(1)}%）` },
+        });
+        seg.style.width = `${Math.max(weight, 1.5)}%`;
+        seg.style.background = color;
+        bar.append(seg);
+      }
+
+      const chip = element("button", {
+        className: `usage-purpose-chip${activePurpose === purpose ? " active" : ""}`,
+        attributes: { type: "button" },
+      });
+      const dot = element("span", { className: "usage-purpose-dot", attributes: { "aria-hidden": "true" } });
+      dot.style.background = color;
+      const pctText = totalConfirmed > 0 ? ` ${((amount / totalConfirmed) * 100).toFixed(0)}%` : "";
+      const reservedNote = reserved > 0 ? ` · 预留 ${formatUsd(reserved)}` : "";
+      chip.append(
+        dot,
+        element("span", { className: "usage-purpose-name" }, PURPOSE_LABELS[purpose] || purpose),
+        element("strong", {}, formatUsd(amount)),
+        element("span", { className: "muted" }, `${pctText} · ${count} 次${reservedNote}`),
+      );
+      chip.addEventListener("click", () => onTogglePurpose(purpose));
+      legend.append(chip);
+    }
+
+    panel.append(heading, bar, legend);
+    return panel;
+  }
+
+  function renderEpisodeSummaryTable(byEpisode, summary, onInspectEpisode) {
+    const tableWrap = element("div", { className: "usage-table-wrap" });
+    const table = element("table", { className: "usage-table usage-episode-table" });
+    const thead = element("thead", {});
+    const header = element("tr", {});
+    for (const label of ["节目", "各环节费用拆分", "已确认总额", "在途 / 待对账预留", "调用 / 异常", "最近调用", "操作"]) {
+      header.append(element("th", {}, label));
+    }
+    thead.append(header);
+
+    const tbody = element("tbody", {});
+    const targetUsd = Number(summary.budget_target_usd ?? 0.5);
+    const ceilingUsd = Number(summary.budget_ceiling_usd ?? 0.55);
+
+    for (const ep of byEpisode || []) {
+      const rowCls =
+        ep.budget_status === "over"
+          ? "usage-alert"
+          : ep.budget_status === "warn"
+            ? "usage-warn"
+            : "";
+      const row = element("tr", { className: rowCls });
+
+      const titleCell = element("td", {});
+      if (ep.episode_id) {
+        titleCell.append(element("a", { attributes: { href: `#/episodes/${ep.episode_id}` } }, ep.title || ep.guid));
+        if (ep.feed) titleCell.append(element("div", { className: "muted" }, formatFeedName(ep.feed)));
+      } else {
+        titleCell.append(element("span", { className: "muted" }, "不绑期数（如节目分类）"));
+      }
+      row.append(titleCell);
+
+      const splitCell = element("td", {});
+      const pills = element("div", { className: "usage-ep-pills" });
+      for (const [purpose, bucket] of Object.entries(ep.by_purpose || {})) {
+        const pill = element("span", { className: "usage-ep-pill" });
+        const val = Number(bucket.amount) || 0;
+        const res = Number(bucket.reserved_amount) || 0;
+        pill.textContent = `${PURPOSE_LABELS[purpose] || purpose} ${formatUsd(val)}${res > 0 ? ` (+${formatUsd(res)}预留)` : ""} · ${bucket.count}次`;
+        pills.append(pill);
+      }
+      splitCell.append(pills);
+      row.append(splitCell);
+
+      const confirmedCell = element("td", { className: "cost-cell" });
+      confirmedCell.append(
+        element("strong", { attributes: { title: `$${Number(ep.confirmed_amount).toFixed(6)}` } }, formatUsd(ep.confirmed_amount)),
+      );
+      if (ep.budget_status === "over") {
+        confirmedCell.append(element("div", {}, ""), element("span", { className: "badge danger" }, `超上限 >$${ceilingUsd.toFixed(2)}`));
+      } else if (ep.budget_status === "warn") {
+        confirmedCell.append(element("div", {}, ""), element("span", { className: "badge gold" }, `超目标 ≥$${targetUsd.toFixed(2)}`));
+      }
+      row.append(confirmedCell);
+
+      const reservedCell = element("td", { className: "cost-cell" });
+      if (Number(ep.reserved_amount) > 0) {
+        reservedCell.append(element("strong", { attributes: { title: `$${Number(ep.reserved_amount).toFixed(6)}` } }, formatUsd(ep.reserved_amount)));
+      } else {
+        reservedCell.append(element("span", { className: "muted" }, "$0.00"));
+      }
+      row.append(reservedCell);
+
+      const statCell = element("td", {});
+      statCell.append(element("div", {}, `共 ${ep.call_count} 次 · 成功 ${ep.success_count}`));
+      const issues = [];
+      if (ep.unknown_count > 0) issues.push(`待对账 ${ep.unknown_count}`);
+      if (ep.intent_count > 0) issues.push(`进行中 ${ep.intent_count}`);
+      if (ep.failed_count > 0) issues.push(`失败 ${ep.failed_count}`);
+      if (ep.unpriced_count > 0) issues.push(`无金额 ${ep.unpriced_count}`);
+      if (issues.length > 0) {
+        statCell.append(element("div", { className: "muted" }, issues.join(" · ")));
+      }
+      row.append(statCell);
+
+      row.append(element("td", { className: "usage-time-cell" }, formatDate(ep.last_triggered_at)));
+
+      const actCell = element("td", {});
+      if (ep.episode_id) {
+        const inspectBtn = element("button", { className: "secondary small-btn", attributes: { type: "button" } }, "查看明细");
+        inspectBtn.addEventListener("click", () => onInspectEpisode(String(ep.episode_id)));
+        actCell.append(inspectBtn);
+      } else {
+        actCell.append(element("span", { className: "muted" }, "—"));
+      }
+      row.append(actCell);
+
+      tbody.append(row);
+    }
+
+    if (!byEpisode || byEpisode.length === 0) {
+      const empty = element("tr", {});
+      empty.append(element("td", { attributes: { colspan: "7" } }, "没有符合条件的节目消费汇总。"));
+      tbody.append(empty);
+    }
+
+    table.append(thead, tbody);
+    tableWrap.append(table);
+    return tableWrap;
   }
 
   async function loadUsage(params = {}) {
@@ -1879,37 +2672,134 @@
     setPageTitle("用量与费用");
     renderLoading("正在汇总调用账本…");
 
+    const activeView = params.view === "episodes" ? "episodes" : "calls";
+    const apiParams = { ...params, limit: USAGE_PAGE_LIMIT, offset: 0 };
+
     try {
-      const result = await api(`/api/usage${usageQuery(params)}`);
+      await ensureUserRole();
+      const result = await api(`/api/usage${usageApiQuery(apiParams)}`);
       const hero = element("section", { className: "page-hero" });
       const heroCopy = element("div", {});
       heroCopy.append(
         element("span", { className: "hero-kicker" }, "Cost Ledger · 透明账本"),
         element("h1", {}, "用量与费用"),
-        element("p", { className: "hero-subtitle" }, "按期数、环节与供应商查看转写和翻译调用成本估算与对账状态。"),
+        element(
+          "p",
+          { className: "hero-subtitle" },
+          currentUser.is_admin
+            ? "区分已确认费用与在途预留，支持按节目汇总超标预警及管理员直接核销待对账记录。"
+            : "按期数、环节、模型与供应商查看调用成本与对账状态（已确认费用不含失败调用）。",
+        ),
       );
       hero.append(heroCopy);
 
+      const summary = result.summary || {};
+      const confirmedUsd = Number(summary.confirmed_amount ?? summary.total_amount ?? 0);
+      const reservedUsd = Number(summary.reserved_amount ?? 0);
       const cards = element("div", { className: "usage-cards" });
-      const cardData = [
-        ["估算总额", formatUsd(result.summary.total_amount), `$${Number(result.summary.total_amount).toFixed(6)}`, false],
-        ["覆盖期数", String(result.summary.episode_count), "", false],
-        ["调用次数", String(result.summary.call_count), "", false],
-        ["待对账", String(result.summary.unknown_count), "", Number(result.summary.unknown_count) > 0],
-        ["失败调用", String(result.summary.failed_count), "", Number(result.summary.failed_count) > 0],
-        ["无金额记录", String(result.summary.unpriced_count), "", false],
-      ];
-      for (const [label, value, tooltip, alert] of cardData) {
-        const card = element("div", { className: `usage-card${alert ? " alert" : ""}` });
-        const strong = element("strong", { attributes: tooltip ? { title: tooltip } : {} }, value);
-        card.append(element("span", {}, label), strong);
-        cards.append(card);
-      }
+
+      const buildCard = ({ label, value, sub, tooltip, alert, warn, active, onClick }) => {
+        const cls = [
+          "usage-card",
+          alert ? "alert" : "",
+          warn ? "warn" : "",
+          onClick ? "clickable" : "",
+          active ? "active" : "",
+        ].filter(Boolean).join(" ");
+        const card = element(onClick ? "button" : "div", {
+          className: cls,
+          attributes: onClick ? { type: "button" } : {},
+        });
+        card.append(
+          element("span", { className: "usage-card-label" }, label),
+          element("strong", { attributes: tooltip ? { title: tooltip } : {} }, value),
+        );
+        if (sub) card.append(element("small", { className: "usage-card-sub" }, sub));
+        if (onClick) card.addEventListener("click", onClick);
+        return card;
+      };
+
+      const toggleStatusFilter = (targetStatus) => {
+        const nextStatus = params.status === targetStatus ? "" : targetStatus;
+        navigateUsage({ ...params, status: nextStatus, view: "calls" });
+      };
+
+      cards.append(
+        buildCard({
+          label: "已确认费用",
+          value: formatUsd(confirmedUsd),
+          sub: `仅成功调用（${summary.success_count ?? 0} 次）`,
+          tooltip: `$${confirmedUsd.toFixed(6)}（不含在途、待对账与失败）`,
+        }),
+        buildCard({
+          label: "在途 / 待对账预留",
+          value: formatUsd(reservedUsd),
+          sub: "intent + unknown · failed 不计入",
+          tooltip: `$${reservedUsd.toFixed(6)}`,
+          warn: reservedUsd > 0,
+        }),
+        buildCard({
+          label: "覆盖期数",
+          value: String(summary.episode_count ?? 0),
+          sub: Number(summary.over_budget_episode_count) > 0
+            ? `含 ${summary.over_budget_episode_count} 期达 $${Number(summary.budget_target_usd ?? 0.5).toFixed(2)} 线`
+            : `目标单期 <$${Number(summary.budget_target_usd ?? 0.5).toFixed(2)}`,
+          warn: Number(summary.over_budget_episode_count) > 0,
+        }),
+        buildCard({
+          label: "调用次数",
+          value: String(summary.call_count ?? 0),
+          sub: Number(summary.unpriced_count) > 0 ? `无金额 ${summary.unpriced_count} 条` : "全部已定价",
+        }),
+        buildCard({
+          label: "待对账（点击筛选）",
+          value: String(summary.unknown_count ?? 0),
+          sub: params.status === "unknown" ? "当前已筛选 · 再点清除" : "点击查看待核销记录",
+          alert: Number(summary.unknown_count) > 0,
+          active: params.status === "unknown",
+          onClick: () => toggleStatusFilter("unknown"),
+        }),
+        buildCard({
+          label: "失败调用（点击筛选）",
+          value: String(summary.failed_count ?? 0),
+          sub: params.status === "failed" ? "当前已筛选 · 再点清除" : "不计入总费用",
+          alert: Number(summary.failed_count) > 0,
+          active: params.status === "failed",
+          onClick: () => toggleStatusFilter("failed"),
+        }),
+      );
+
+      const purposePanel = renderPurposeBreakdown(result.by_purpose, params.purpose || "", (purpose) => {
+        navigateUsage({ ...params, purpose: params.purpose === purpose ? "" : purpose });
+      });
+
+      const viewBar = element("div", { className: "usage-view-bar" });
+      const tabs = element("div", { className: "discover-tabs usage-tabs", attributes: { role: "tablist" } });
+      const callsTab = element("button", {
+        className: `discover-tab${activeView === "calls" ? " active" : ""}`,
+        attributes: { type: "button", role: "tab", "aria-selected": activeView === "calls" ? "true" : "false" },
+      }, `调用明细 (${result.total_count ?? result.items.length})`);
+      const episodesTab = element("button", {
+        className: `discover-tab${activeView === "episodes" ? " active" : ""}`,
+        attributes: { type: "button", role: "tab", "aria-selected": activeView === "episodes" ? "true" : "false" },
+      }, `按节目汇总 (${(result.by_episode || []).length})`);
+      callsTab.addEventListener("click", () => navigateUsage({ ...params, view: "calls" }));
+      episodesTab.addEventListener("click", () => navigateUsage({ ...params, view: "episodes" }));
+      tabs.append(callsTab, episodesTab);
+      viewBar.append(tabs);
 
       const filter = element("form", { className: "panel usage-filter" });
+
+      const daysSelect = element("select", { attributes: { name: "days", "aria-label": "按时间范围筛选" } });
+      for (const [val, label] of [["", "全部时间"], ["7", "近 7 天"], ["30", "近 30 天"], ["90", "近 90 天"]]) {
+        const opt = element("option", { attributes: { value: val } }, label);
+        opt.selected = String(params.days || "") === val;
+        daysSelect.append(opt);
+      }
+
       const episodeSelect = element("select", { attributes: { name: "episodeId", "aria-label": "按节目筛选" } });
       episodeSelect.append(element("option", { attributes: { value: "" } }, "全部节目"));
-      for (const episode of result.filters.episodes) {
+      for (const episode of result.filters.episodes || []) {
         const option = element("option", { attributes: { value: String(episode.id) } }, episode.title || episode.guid);
         option.selected = String(params.episodeId || "") === String(episode.id);
         episodeSelect.append(option);
@@ -1917,7 +2807,7 @@
 
       const purposeSelect = element("select", { attributes: { name: "purpose", "aria-label": "按用途筛选" } });
       purposeSelect.append(element("option", { attributes: { value: "" } }, "全部用途"));
-      for (const purpose of result.filters.purposes) {
+      for (const purpose of result.filters.purposes || []) {
         const option = element("option", { attributes: { value: purpose } }, PURPOSE_LABELS[purpose] || purpose);
         option.selected = params.purpose === purpose;
         purposeSelect.append(option);
@@ -1925,7 +2815,7 @@
 
       const statusSelect = element("select", { attributes: { name: "status", "aria-label": "按状态筛选" } });
       statusSelect.append(element("option", { attributes: { value: "" } }, "全部状态"));
-      for (const status of result.filters.statuses) {
+      for (const status of result.filters.statuses || []) {
         const option = element("option", { attributes: { value: status } }, USAGE_STATUS_LABELS[status] || status);
         option.selected = params.status === status;
         statusSelect.append(option);
@@ -1933,90 +2823,107 @@
 
       const providerSelect = element("select", { attributes: { name: "provider", "aria-label": "按供应商筛选" } });
       providerSelect.append(element("option", { attributes: { value: "" } }, "全部供应商"));
-      for (const provider of result.filters.providers) {
+      for (const provider of result.filters.providers || []) {
         const option = element("option", { attributes: { value: provider } }, provider);
         option.selected = params.provider === provider;
         providerSelect.append(option);
       }
 
-      const submitFilter = () => loadUsage({
+      const modelSelect = element("select", { attributes: { name: "model", "aria-label": "按模型筛选" } });
+      modelSelect.append(element("option", { attributes: { value: "" } }, "全部模型"));
+      for (const model of result.filters.models || []) {
+        const option = element("option", { attributes: { value: model } }, model);
+        option.selected = params.model === model;
+        modelSelect.append(option);
+      }
+
+      const submitFilter = () => navigateUsage({
+        days: daysSelect.value,
         episodeId: episodeSelect.value,
         purpose: purposeSelect.value,
         status: statusSelect.value,
         provider: providerSelect.value,
+        model: modelSelect.value,
+        view: activeView,
       });
 
-      for (const sel of [episodeSelect, purposeSelect, statusSelect, providerSelect]) {
+      for (const sel of [daysSelect, episodeSelect, purposeSelect, statusSelect, providerSelect, modelSelect]) {
         sel.addEventListener("change", submitFilter);
       }
       const reset = element("button", { className: "secondary", attributes: { type: "button" } }, "重置筛选");
-      reset.addEventListener("click", () => loadUsage());
-      filter.append(episodeSelect, purposeSelect, statusSelect, providerSelect, reset);
+      reset.addEventListener("click", () => navigateUsage({ view: activeView }));
+      filter.append(daysSelect, episodeSelect, purposeSelect, statusSelect, providerSelect, modelSelect, reset);
       filter.addEventListener("submit", (event) => {
         event.preventDefault();
         submitFilter();
       });
 
-      const tableWrap = element("div", { className: "usage-table-wrap" });
-      const table = element("table", { className: "usage-table" });
-      const thead = element("thead", {});
-      const header = element("tr", {});
-      for (const label of ["触发时间", "所属节目", "用途 / 模型", "用量依据", "费用", "状态", "调用标识"]) {
-        header.append(element("th", {}, label));
-      }
-      thead.append(header);
-
-      const tbody = element("tbody", {});
-      for (const item of result.items) {
-        const isAlert = item.status === "unknown" || item.status === "failed";
-        const row = element("tr", { className: isAlert ? "usage-alert" : "" });
-        row.append(element("td", {}, formatDate(item.triggered_at)));
-
-        const episodeCell = element("td", {});
-        if (item.episode_id) {
-          episodeCell.append(element("a", { attributes: { href: `#/episodes/${item.episode_id}` } }, item.title || item.guid));
-        } else {
-          episodeCell.append(element("span", { className: "muted" }, "不绑期数"));
-        }
-        row.append(episodeCell);
-
-        const modelCell = element("td", {});
-        modelCell.append(
-          element("div", {}, `${PURPOSE_LABELS[item.purpose] || item.purpose} · ${item.provider || "未知"}`),
-          element("div", { className: "muted" }, item.model || "未知模型"),
+      const contentParts = [];
+      if (activeView === "episodes") {
+        contentParts.push(
+          renderEpisodeSummaryTable(result.by_episode, summary, (episodeId) => {
+            navigateUsage({ ...params, episodeId, view: "calls" });
+          }),
         );
-        row.append(modelCell);
-
-        row.append(element("td", { className: "usage-basis" }, item.usage_basis || "未记录"));
-
-        const costCell = element("td", { className: "cost-cell" });
-        if (item.cost_amount === null) {
-          costCell.append(element("span", { className: "badge gold" }, "未对账"));
-        } else {
-          const sourceLabel = item.cost_source === "ledger_estimate" ? "账本估算" : "模型返回";
-          costCell.append(
-            element("strong", { attributes: { title: `$${Number(item.cost_amount).toFixed(6)}` } }, formatUsd(item.cost_amount)),
-            element("div", { className: "muted" }, sourceLabel),
-          );
+      } else {
+        const tableWrap = element("div", { className: "usage-table-wrap" });
+        const table = element("table", { className: "usage-table" });
+        const thead = element("thead", {});
+        const header = element("tr", {});
+        for (const label of ["触发时间", "所属节目", "用途 / 模型", "用量摘要", "费用", "状态", "调用标识"]) {
+          header.append(element("th", {}, label));
         }
-        row.append(costCell);
+        thead.append(header);
 
-        const statusCell = element("td", {});
-        const badgeCls = item.status === "success" ? "badge" : isAlert ? "badge danger" : "badge neutral";
-        statusCell.append(element("span", { className: badgeCls }, USAGE_STATUS_LABELS[item.status] || item.status));
-        row.append(statusCell);
+        const tbody = element("tbody", {});
+        let loadedCount = result.items.length;
+        const totalCount = Number(result.total_count ?? result.items.length);
+        let hasMore = Boolean(result.has_more ?? result.truncated);
 
-        row.append(element("td", { className: "call-ref" }, item.call_ref));
-        tbody.append(row);
+        const reloadCurrent = () => loadUsage(params);
+        renderUsageCallRows(tbody, result.items, params, reloadCurrent);
+
+        if (result.items.length === 0) {
+          const empty = element("tr", {});
+          empty.append(element("td", { attributes: { colspan: "7" } }, "没有符合条件的消费记录。"));
+          tbody.append(empty);
+        }
+        table.append(thead, tbody);
+        tableWrap.append(table);
+        contentParts.push(tableWrap);
+
+        if (totalCount > 0) {
+          const pager = element("div", { className: "usage-pager" });
+          const pagerInfo = element("span", { className: "muted" }, `已显示 ${loadedCount} / ${totalCount} 条（上方统计覆盖全部筛选结果）`);
+          pager.append(pagerInfo);
+          if (hasMore) {
+            const loadMoreBtn = element("button", { className: "secondary", attributes: { type: "button" } }, "加载更多");
+            loadMoreBtn.addEventListener("click", async () => {
+              loadMoreBtn.disabled = true;
+              loadMoreBtn.textContent = "加载中…";
+              try {
+                const next = await api(`/api/usage${usageApiQuery({ ...params, limit: USAGE_PAGE_LIMIT, offset: loadedCount })}`);
+                renderUsageCallRows(tbody, next.items || [], params, reloadCurrent);
+                loadedCount += (next.items || []).length;
+                hasMore = Boolean(next.has_more);
+                pagerInfo.textContent = `已显示 ${loadedCount} / ${totalCount} 条（上方统计覆盖全部筛选结果）`;
+                if (!hasMore || (next.items || []).length === 0) {
+                  loadMoreBtn.remove();
+                } else {
+                  loadMoreBtn.disabled = false;
+                  loadMoreBtn.textContent = "加载更多";
+                }
+              } catch (error) {
+                handleError(error);
+                loadMoreBtn.disabled = false;
+                loadMoreBtn.textContent = "加载更多";
+              }
+            });
+            pager.append(loadMoreBtn);
+          }
+          contentParts.push(pager);
+        }
       }
-
-      if (result.items.length === 0) {
-        const empty = element("tr", {});
-        empty.append(element("td", { attributes: { colspan: "7" } }, "没有符合条件的消费记录。"));
-        tbody.append(empty);
-      }
-      table.append(thead, tbody);
-      tableWrap.append(table);
 
       const r2 = element("div", { className: "r2-banner" });
       r2.append(
@@ -2024,10 +2931,9 @@
         element("a", { attributes: { href: "https://dash.cloudflare.com/", target: "_blank", rel: "noopener" } }, "前往 Cloudflare 控制台 ↗"),
       );
 
-      const parts = [hero, cards, filter, tableWrap, r2];
-      if (result.truncated) {
-        parts.push(element("p", { className: "muted" }, "明细仅显示前 500 条，上方统计仍覆盖全部筛选结果。"));
-      }
+      const parts = [hero, cards];
+      if (purposePanel) parts.push(purposePanel);
+      parts.push(viewBar, filter, ...contentParts, r2);
       root.replaceChildren(...parts);
     } catch (error) {
       handleError(error);
@@ -2037,14 +2943,31 @@
 
   /* ---------- Discover & Policy Management (#/discover) ---------- */
 
-  async function refreshUserRole() {
-    if (!navDiscover) return;
-    try {
-      const me = await api("/api/me");
-      navDiscover.hidden = !me?.is_admin;
-    } catch (_) {
-      navDiscover.hidden = true;
+  function ensureUserRole() {
+    if (currentUser.loaded) return Promise.resolve(currentUser);
+    if (!userRolePromise) {
+      userRolePromise = api("/api/me")
+        .then((me) => {
+          currentUser = {
+            is_admin: Boolean(me?.is_admin),
+            role: me?.role || null,
+            email: me?.email || null,
+            loaded: true,
+          };
+          if (navDiscover) navDiscover.hidden = !currentUser.is_admin;
+          return currentUser;
+        })
+        .catch(() => {
+          currentUser = { is_admin: false, role: null, email: null, loaded: true };
+          if (navDiscover) navDiscover.hidden = true;
+          return currentUser;
+        });
     }
+    return userRolePromise;
+  }
+
+  async function refreshUserRole() {
+    return ensureUserRole();
   }
 
   function buildPromptPreview(policyObj) {
@@ -2751,7 +3674,7 @@
     } else if (path === "#/discover") {
       renderDiscover();
     } else if (path === "#/usage") {
-      loadUsage();
+      loadUsage(parseUsageParamsFromQuery(query));
     } else if (path === "#/review") {
       renderInbox();
     } else {

@@ -285,9 +285,11 @@ def test_deepseek_success_usage_and_duplicate_guard(conn, monkeypatch):
     assert result.relevant is True
     row = ledger.get_by_ref(conn, result.call_ref)
     assert row["status"] == "success"
-    assert row["amount_est"] > 0
+    # 实际 token 费用：(100 * 0.3 + 20 * 1.2) / 1_000_000 = 0.000054，远小于预留上界
+    assert row["amount_est"] == pytest.approx(0.000054)
     assert "estimate=versioned_max_tokens" in row["usage_basis"]
     assert "prompt_tokens=100" in row["usage_basis"]
+    assert "cost_source=catalog" in row["usage_basis"]
     with pytest.raises(ClassificationError, match="禁止自动重发"):
         classifier(conn, candidate)
     assert len(requests) == 1
@@ -433,3 +435,22 @@ def test_feed_scoped_topics_change_prompt(conn, monkeypatch, tmp_path):
     classifier(conn, candidate)
     system = captured[0]["messages"][0]["content"]
     assert "Manchester United" in system and "Chelsea" not in system
+
+
+def test_deepseek_missing_usage_retains_bound_estimate(conn):
+    """响应缺少 token usage 时保留保守预留上界并标记 usage_missing=true。"""
+    _feed(conn)
+    candidate = _candidate(conn, guid="no-usage-ep")
+    classifier = DeepSeekClassifier(
+        api_key="test-key",
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, json={
+            "choices": [{"message": {"content": '{"relevant":false,"reason":"other"}'}}],
+            "usage": {},
+        })),
+    )
+    result = classifier(conn, candidate)
+    row = ledger.get_by_ref(conn, result.call_ref)
+    assert row["status"] == "success"
+    # (20000 * 0.3 + 256 * 1.2) / 1_000_000 = 0.0063072
+    assert row["amount_est"] == pytest.approx(0.0063072)
+    assert "usage_missing=true" in row["usage_basis"]
