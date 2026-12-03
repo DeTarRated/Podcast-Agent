@@ -7,7 +7,9 @@ from __future__ import annotations
 import ipaddress
 import socket
 import sqlite3
+import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from typing import Optional
 from urllib.parse import urlparse
 
@@ -18,9 +20,14 @@ from discover import policy as policy_mod
 from state import feed as feed_state
 
 ITUNES_SEARCH_URL = "https://itunes.apple.com/search"
-MAX_PROBE_BYTES = 5 * 1024 * 1024
+MAX_PROBE_STREAM_BYTES = 2 * 1024 * 1024
+PROBE_FALLBACK_BYTES = 512 * 1024
+PROBE_EARLY_STOP_ITEMS = 5
+PROBE_CHUNK_SIZE = 16 * 1024
 MAX_REDIRECTS = 5
 HTTP_HEADERS = {"User-Agent": "podcast-agent/0.1 (feed-probe)"}
+_REJECTED_CONTENT_PREFIXES = ("audio/", "video/", "image/", "application/pdf", "application/zip")
+_VALID_FEED_ROOTS = {"rss", "feed", "rdf"}
 
 
 class DiscoverManageError(RuntimeError):
@@ -225,6 +232,214 @@ def search_podcasts(query: str, *, limit: int = 8, client: Optional[httpx.Client
     return {"items": items, "count": len(items)}
 
 
+def _local_tag(tag: str) -> str:
+    return tag.rsplit("}", 1)[-1].lower() if isinstance(tag, str) else ""
+
+
+def _parse_date_text(raw: Optional[str]) -> Optional[str]:
+    text = (raw or "").strip()
+    if not text:
+        return None
+    try:
+        dt = parsedate_to_datetime(text)
+    except (TypeError, ValueError):
+        dt = None
+    if dt is None:
+        try:
+            dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc).isoformat(timespec="seconds")
+
+
+def _extract_xml_entry(elem: ET.Element) -> dict:
+    title = ""
+    published_raw = ""
+    has_audio = False
+    for child in elem:
+        tag = _local_tag(child.tag)
+        if tag == "title" and not title:
+            title = "".join(child.itertext()).strip()
+        elif tag in ("pubdate", "published", "updated", "date") and not published_raw:
+            published_raw = "".join(child.itertext()).strip()
+        elif tag == "enclosure":
+            if (child.attrib.get("url") or child.attrib.get("href") or "").strip():
+                has_audio = True
+        elif tag == "link":
+            rel = (child.attrib.get("rel") or "").strip().lower()
+            href = (child.attrib.get("href") or "").strip()
+            if rel == "enclosure" and href:
+                has_audio = True
+        elif tag == "content":
+            # 兼容 media:content 音频直链
+            url = (child.attrib.get("url") or "").strip()
+            media_type = (child.attrib.get("type") or "").strip().lower()
+            if url and (not media_type or media_type.startswith("audio/")):
+                has_audio = True
+    return {
+        "title": title or "未命名节目",
+        "published_at": _parse_date_text(published_raw),
+        "has_audio": has_audio,
+    }
+
+
+def _looks_like_non_feed_head(head: bytes) -> bool:
+    stripped = head.lstrip(b"\xef\xbb\xbf \t\r\n")
+    if not stripped:
+        return False
+    if not stripped.startswith(b"<"):
+        return True
+    lower = stripped[:32].lower()
+    return lower.startswith(b"<!doctype html") or lower.startswith(b"<html")
+
+
+def _build_probe_result_from_feedparser(content: bytes, *, feed_url: str, truncated: bool) -> dict:
+    parsed_feed = feedparser.parse(content)
+    entries = list(parsed_feed.entries or [])
+    if not entries and parsed_feed.bozo:
+        raise DiscoverManageError("probe_failed", "链接返回的不是可解析的 RSS / Atom 订阅源")
+    title = (parsed_feed.feed.get("title") or "").strip() if parsed_feed.feed else ""
+    description = (
+        parsed_feed.feed.get("subtitle") or parsed_feed.feed.get("description") or ""
+    ).strip() if parsed_feed.feed else ""
+    if not entries and not title:
+        raise DiscoverManageError("probe_failed", "链接返回的不是可解析的 RSS / Atom 订阅源")
+    selected = entries[:PROBE_EARLY_STOP_ITEMS] if truncated else entries
+    audio_count = sum(1 for entry in selected if _has_audio(entry))
+    samples = [
+        {
+            "title": (entry.get("title") or "未命名节目").strip(),
+            "published_at": _entry_published(entry),
+            "has_audio": _has_audio(entry),
+        }
+        for entry in selected[:3]
+    ]
+    return {
+        "feed_url": feed_url,
+        "title": title or "未命名节目源",
+        "description": description[:240],
+        "entry_count": len(selected),
+        "audio_entry_count": audio_count,
+        "sample_episodes": samples,
+        "truncated": truncated,
+    }
+
+
+def _stream_parse_feed(response: httpx.Response, *, feed_url: str) -> dict:
+    content_type = (response.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+    if any(content_type.startswith(prefix) for prefix in _REJECTED_CONTENT_PREFIXES):
+        raise DiscoverManageError("probe_failed", f"链接返回的是非订阅源媒体类型（{content_type}）")
+
+    parser = ET.XMLPullParser(events=("start", "end"))
+    stack: list[str] = []
+    root_tag: Optional[str] = None
+    feed_title = ""
+    feed_description = ""
+    entries: list[dict] = []
+    fallback_buffer = bytearray()
+    total_read = 0
+    saw_root_end = False
+    early_stopped = False
+    xml_broken = False
+    checked_head = False
+
+    for chunk in response.iter_bytes(chunk_size=PROBE_CHUNK_SIZE):
+        if not chunk:
+            continue
+        total_read += len(chunk)
+        if len(fallback_buffer) < PROBE_FALLBACK_BYTES:
+            remaining = PROBE_FALLBACK_BYTES - len(fallback_buffer)
+            fallback_buffer.extend(chunk[:remaining])
+        if not checked_head and len(fallback_buffer.lstrip(b"\xef\xbb\xbf \t\r\n")) >= 16:
+            checked_head = True
+            if _looks_like_non_feed_head(bytes(fallback_buffer)):
+                raise DiscoverManageError("probe_failed", "链接返回的不是可解析的 RSS / Atom 订阅源")
+
+        if not xml_broken:
+            try:
+                parser.feed(chunk)
+                for event, elem in parser.read_events():
+                    tag = _local_tag(elem.tag)
+                    if event == "start":
+                        if root_tag is None:
+                            root_tag = tag
+                            if root_tag not in _VALID_FEED_ROOTS:
+                                raise DiscoverManageError("probe_failed", "链接返回的不是可解析的 RSS / Atom 订阅源")
+                        stack.append(tag)
+                    else:
+                        parent = stack[-2] if len(stack) >= 2 else ""
+                        in_entry = any(ancestor in ("item", "entry") for ancestor in stack[:-1])
+                        if not in_entry and parent in ("channel", "feed"):
+                            if tag == "title" and not feed_title:
+                                feed_title = "".join(elem.itertext()).strip()
+                            elif tag in ("description", "subtitle", "tagline") and not feed_description:
+                                feed_description = "".join(elem.itertext()).strip()
+                        if tag in ("item", "entry") and len(entries) < PROBE_EARLY_STOP_ITEMS:
+                            entries.append(_extract_xml_entry(elem))
+                            elem.clear()
+                        elif not in_entry and parent in ("channel", "feed") and tag not in ("channel", "feed"):
+                            elem.clear()
+                        if len(stack) == 1:
+                            saw_root_end = True
+                        if stack:
+                            stack.pop()
+            except ET.ParseError:
+                xml_broken = True
+
+        if not xml_broken and len(entries) >= PROBE_EARLY_STOP_ITEMS:
+            early_stopped = not saw_root_end
+            break
+        if xml_broken and (
+            len(fallback_buffer) >= PROBE_FALLBACK_BYTES
+            or fallback_buffer.lower().count(b"</item>") >= PROBE_EARLY_STOP_ITEMS
+            or fallback_buffer.lower().count(b"</entry>") >= PROBE_EARLY_STOP_ITEMS
+        ):
+            early_stopped = True
+            break
+        if total_read >= MAX_PROBE_STREAM_BYTES:
+            early_stopped = True
+            break
+
+    if total_read == 0:
+        raise DiscoverManageError("probe_failed", "RSS 响应内容为空")
+    if _looks_like_non_feed_head(bytes(fallback_buffer)):
+        raise DiscoverManageError("probe_failed", "链接返回的不是可解析的 RSS / Atom 订阅源")
+
+    if not xml_broken and not early_stopped:
+        try:
+            parser.close()
+            for event, elem in parser.read_events():
+                if event == "end":
+                    tag = _local_tag(elem.tag)
+                    if tag in ("item", "entry") and len(entries) < PROBE_EARLY_STOP_ITEMS:
+                        entries.append(_extract_xml_entry(elem))
+        except ET.ParseError:
+            xml_broken = True
+
+    if xml_broken:
+        return _build_probe_result_from_feedparser(
+            bytes(fallback_buffer), feed_url=feed_url, truncated=early_stopped
+        )
+
+    if root_tag is None:
+        raise DiscoverManageError("probe_failed", "链接返回的不是可解析的 RSS / Atom 订阅源")
+    if not entries and early_stopped:
+        raise DiscoverManageError("probe_failed", "前 2MB 内容内未解析到 RSS / Atom 节目条目")
+
+    audio_count = sum(1 for entry in entries if entry["has_audio"])
+    return {
+        "feed_url": feed_url,
+        "title": feed_title or "未命名节目源",
+        "description": feed_description[:240],
+        "entry_count": len(entries),
+        "audio_entry_count": audio_count,
+        "sample_episodes": entries[:3],
+        "truncated": early_stopped,
+    }
+
+
 def probe_feed(feed_url: str, *, client: Optional[httpx.Client] = None) -> dict:
     if client is None:
         url = _validate_public_url(feed_url)
@@ -239,23 +454,19 @@ def probe_feed(feed_url: str, *, client: Optional[httpx.Client] = None) -> dict:
         client = httpx.Client(timeout=12.0, headers=HTTP_HEADERS, follow_redirects=False)
     try:
         current_url = url
-        response = None
         for _ in range(MAX_REDIRECTS + 1):
-            response = client.get(current_url)
-            if response.status_code in (301, 302, 303, 307, 308):
-                location = response.headers.get("location")
-                if not location:
-                    break
-                next_url = str(response.url.join(location))
-                current_url = _validate_public_url(next_url) if own_client else next_url
-                continue
-            break
-        if response is None:
-            raise DiscoverManageError("probe_failed", "未能获取 RSS 响应")
-        response.raise_for_status()
-        content = response.content
-        if len(content) > MAX_PROBE_BYTES:
-            raise DiscoverManageError("probe_failed", "RSS 响应体积超过 5MB 上限")
+            with client.stream("GET", current_url) as response:
+                if response.status_code in (301, 302, 303, 307, 308):
+                    location = response.headers.get("location")
+                    if not location:
+                        response.raise_for_status()
+                        return _stream_parse_feed(response, feed_url=current_url)
+                    next_url = str(response.url.join(location))
+                    current_url = _validate_public_url(next_url) if own_client else next_url
+                    continue
+                response.raise_for_status()
+                return _stream_parse_feed(response, feed_url=current_url)
+        raise DiscoverManageError("probe_failed", "RSS 链接重定向次数过多")
     except DiscoverManageError:
         raise
     except httpx.HTTPError as exc:
@@ -263,31 +474,6 @@ def probe_feed(feed_url: str, *, client: Optional[httpx.Client] = None) -> dict:
     finally:
         if own_client:
             client.close()
-
-    parsed_feed = feedparser.parse(content)
-    entries = list(parsed_feed.entries or [])
-    if not entries and parsed_feed.bozo:
-        raise DiscoverManageError("probe_failed", "链接返回的不是可解析的 RSS / Atom 订阅源")
-
-    title = (parsed_feed.feed.get("title") or "").strip() if parsed_feed.feed else ""
-    description = (parsed_feed.feed.get("subtitle") or parsed_feed.feed.get("description") or "").strip() if parsed_feed.feed else ""
-    audio_count = sum(1 for entry in entries if _has_audio(entry))
-    samples = [
-        {
-            "title": (entry.get("title") or "未命名节目").strip(),
-            "published_at": _entry_published(entry),
-            "has_audio": _has_audio(entry),
-        }
-        for entry in entries[:3]
-    ]
-    return {
-        "feed_url": current_url,
-        "title": title or "未命名节目源",
-        "description": description[:240],
-        "entry_count": len(entries),
-        "audio_entry_count": audio_count,
-        "sample_episodes": samples,
-    }
 
 
 def _policy_response(current: policy_mod.Policy, *, source: str) -> dict:

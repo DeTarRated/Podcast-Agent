@@ -3123,9 +3123,12 @@
             const info = await api("/api/discover/probe", { method: "POST", body: { feedUrl: url } });
             if (!nameInput.value.trim() && info.title) nameInput.value = info.title;
             const box = element("div", { className: "probe-box" });
+            const summaryLine = info.truncated
+              ? `已流式采样最新 ${info.entry_count} 条记录（大订阅源已提前停止读取），其中 ${info.audio_entry_count} 条含音频直链`
+              : `共 ${info.entry_count} 条记录，其中 ${info.audio_entry_count} 条含音频直链`;
             box.append(
               element("strong", {}, `解析成功：${info.title}`),
-              element("div", { className: "muted" }, `共 ${info.entry_count} 条记录，其中 ${info.audio_entry_count} 条含音频直链`),
+              element("div", { className: "muted" }, summaryLine),
             );
             if (info.sample_episodes?.length) {
               const ul = element("ul", {});

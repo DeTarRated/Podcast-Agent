@@ -3,7 +3,7 @@
 模拟场景：
 - RSS 源新增、编辑名称、停用与重新启用，重复 feed_url 报 conflict
 - Apple Podcasts 搜索结果解析与 feedUrl 去重
-- RSS 链接探测解析标题、条目数与音频样本，以及 localhost / 内网 IP 的 SSRF 拦截
+- RSS 链接探测流式早停解析：小源全量统计、超大源（>5MB / 上千期）读完前几条立即停流不 OOM、Atom 与略畸形 XML 容错回退、HTML/音频/SSRF 拒绝
 - 发现策略 fallback 读取、合法策略原子落盘与提示词预览、非法策略校验拒绝
 - 非管理员角色经 dispatch 调用被 forbidden 拦截
 """
@@ -151,6 +151,7 @@ def test_probe_feed_parses_rss_and_blocks_ssrf():
     assert probed["title"] == "Sky Sports Premier League"
     assert probed["entry_count"] == 2
     assert probed["audio_entry_count"] == 1
+    assert probed["truncated"] is False
     assert probed["sample_episodes"][0]["has_audio"] is True
     assert probed["sample_episodes"][1]["has_audio"] is False
 
@@ -158,6 +159,99 @@ def test_probe_feed_parses_rss_and_blocks_ssrf():
         with pytest.raises(manage.DiscoverManageError) as exc:
             manage.probe_feed(bad_url)
         assert exc.value.code == "validation_error"
+
+
+def test_probe_feed_streams_and_stops_early_on_huge_rss():
+    """超大 RSS（模拟 >6MB、上千期）在读完前几条后立刻停流，不消费全部响应体。"""
+    chunks_sent = 0
+    padding = "A" * 4000
+
+    class HugeRssStream(httpx.SyncByteStream):
+        def __iter__(self):
+            nonlocal chunks_sent
+            header = (
+                b'<?xml version="1.0" encoding="UTF-8"?>'
+                b'<rss version="2.0"><channel>'
+                b'<title>NFL: Good Morning Football</title>'
+                b'<description>Daily football show</description>'
+            )
+            chunks_sent += 1
+            yield header
+            for idx in range(2000):
+                item = (
+                    f"<item><title>Episode {idx + 1}</title>"
+                    f"<pubDate>Thu, 03 Dec 2026 10:00:00 GMT</pubDate>"
+                    f"<description>{padding}</description>"
+                    f'<enclosure url="https://cdn.example/ep{idx + 1}.mp3" type="audio/mpeg"/></item>'
+                ).encode("utf-8")
+                chunks_sent += 1
+                yield item
+            yield b"</channel></rss>"
+
+    client = httpx.Client(
+        transport=httpx.MockTransport(
+            lambda _req: httpx.Response(200, headers={"content-type": "application/xml"}, stream=HugeRssStream())
+        )
+    )
+    probed = manage.probe_feed("https://www.omnycontent.com/d/playlist/example/podcast.rss", client=client)
+    assert probed["title"] == "NFL: Good Morning Football"
+    assert probed["truncated"] is True
+    assert probed["entry_count"] == manage.PROBE_EARLY_STOP_ITEMS
+    assert probed["audio_entry_count"] == manage.PROBE_EARLY_STOP_ITEMS
+    assert len(probed["sample_episodes"]) == 3
+    assert probed["sample_episodes"][0]["title"] == "Episode 1"
+    # 远早于 2000 期就已停止读取流
+    assert chunks_sent < 30
+
+
+def test_probe_feed_handles_atom_malformed_xml_and_rejects_html_or_audio():
+    atom_xml = b"""<?xml version="1.0" encoding="utf-8"?>
+    <feed xmlns="http://www.w3.org/2005/Atom">
+      <title>Atom Show</title>
+      <subtitle>Atom subtitle</subtitle>
+      <entry>
+        <title>Atom Ep 1</title>
+        <updated>2026-12-01T12:00:00Z</updated>
+        <link rel="enclosure" type="audio/mpeg" href="https://cdn.example/a1.mp3"/>
+      </entry>
+    </feed>
+    """
+    atom_client = httpx.Client(transport=httpx.MockTransport(lambda _req: httpx.Response(200, content=atom_xml)))
+    atom_res = manage.probe_feed("https://feeds.example.com/atom.xml", client=atom_client)
+    assert atom_res["title"] == "Atom Show"
+    assert atom_res["entry_count"] == 1
+    assert atom_res["audio_entry_count"] == 1
+    assert atom_res["truncated"] is False
+
+    # 含未转义 & 的畸形 RSS 走 feedparser 容错回退
+    sloppy_rss = (
+        b'<?xml version="1.0"?><rss version="2.0"><channel>'
+        b"<title>Chelsea & Arsenal Show</title>"
+        b"<item><title>Match Review & Preview</title>"
+        b'<enclosure url="https://cdn.example/m1.mp3" type="audio/mpeg"/></item>'
+        b"</channel></rss>"
+    )
+    sloppy_client = httpx.Client(transport=httpx.MockTransport(lambda _req: httpx.Response(200, content=sloppy_rss)))
+    sloppy_res = manage.probe_feed("https://feeds.example.com/sloppy.xml", client=sloppy_client)
+    assert sloppy_res["entry_count"] == 1
+    assert sloppy_res["audio_entry_count"] == 1
+
+    # HTML 页面与音频流立刻被拒
+    html_client = httpx.Client(
+        transport=httpx.MockTransport(lambda _req: httpx.Response(200, content=b"<!DOCTYPE html><html><body>Hi</body></html>"))
+    )
+    with pytest.raises(manage.DiscoverManageError) as html_exc:
+        manage.probe_feed("https://example.com/not-a-feed", client=html_client)
+    assert html_exc.value.code == "probe_failed"
+
+    audio_client = httpx.Client(
+        transport=httpx.MockTransport(
+            lambda _req: httpx.Response(200, headers={"content-type": "audio/mpeg"}, content=b"\xff\xfb" * 100)
+        )
+    )
+    with pytest.raises(manage.DiscoverManageError) as audio_exc:
+        manage.probe_feed("https://cdn.example.com/episode.mp3", client=audio_client)
+    assert audio_exc.value.code == "probe_failed"
 
 
 def test_policy_get_save_and_validation(tmp_path, monkeypatch):
